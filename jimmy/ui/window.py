@@ -152,6 +152,7 @@ class JimmyWindow(QWidget):
 
         self.panel = QFrame()
         self.panel.setObjectName("Panel")
+        self.panel.setProperty("view", "expanded")
         shadow = QGraphicsDropShadowEffect(self)
         shadow.setBlurRadius(38)
         shadow.setOffset(0, 10)
@@ -402,13 +403,14 @@ class JimmyWindow(QWidget):
         phone_box.addWidget(self.phone_preview)
         phone_row = QHBoxLayout()
         phone_row.setSpacing(8)
-        copy_button = QPushButton("Copy")
-        copy_button.setObjectName("Ghost")
-        copy_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        copy_button.clicked.connect(self._copy_phone_preview)
-        phone_row.addWidget(copy_button)
+        self.copy_button = QPushButton("Copy")
+        self.copy_button.setObjectName("Ghost")
+        self.copy_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.copy_button.clicked.connect(self._copy_phone_preview)
+        phone_row.addWidget(self.copy_button)
         phone_row.addStretch(1)
-        self.autocopy = QCheckBox("Auto-Copy (Ctrl+V)")
+        self.autocopy = QCheckBox("Auto-Copy")
+        self.autocopy.setToolTip("Copy incoming phone text to the clipboard (Ctrl+V)")
         self.autocopy.setObjectName("Switch")
         self.autocopy.setChecked(True)
         self.autocopy.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -427,6 +429,7 @@ class JimmyWindow(QWidget):
             label = QLabel(text)
             label.setObjectName("Muted")
             label.setWordWrap(True)
+            label.setMinimumWidth(0)
             line.addWidget(label, 1)
             layout.addWidget(row)
             self.clip_labels.append(label)
@@ -461,7 +464,7 @@ class JimmyWindow(QWidget):
 
         self.phone_text.connect(self._show_phone_text)
         self.phone_file.connect(self._show_saved_file)
-        self.phone_status_text.connect(self.phone_status.setText)
+        self.phone_status_text.connect(self._set_phone_status)
 
         layout.addStretch(1)
         scroll.setWidget(body)
@@ -511,11 +514,23 @@ class JimmyWindow(QWidget):
     def _show_saved_file(self, name: str) -> None:
         self.phone_status.setText(f"Saved: {name}")
 
+    def _set_phone_status(self, text: str) -> None:
+        self.phone_status.setText(text)
+        if text == "Sent to phone":
+            self._flash_button(self.push_button, "Sent!")
+
+    @staticmethod
+    def _flash_button(button: QPushButton, text: str) -> None:
+        original = button.text()
+        button.setText(text)
+        QTimer.singleShot(1400, lambda: button.setText(original))
+
     def _copy_phone_preview(self) -> None:
         try:
             from ..core import system
 
             system.clipboard_set(self.phone_preview.text())
+            self._flash_button(self.copy_button, "Copied!")
         except Exception as exc:
             log.debug("phone preview copy failed: %s", exc)
 
@@ -635,6 +650,9 @@ class JimmyWindow(QWidget):
 
     def _set_view(self, expanded: bool) -> None:
         self._view = "expanded" if expanded else "pill"
+        self.panel.setProperty("view", self._view)
+        self.panel.style().unpolish(self.panel)
+        self.panel.style().polish(self.panel)
         self.pill_widget.setVisible(not expanded)
         self.expanded_widget.setVisible(expanded)
         if expanded:

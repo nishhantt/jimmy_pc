@@ -18,8 +18,11 @@ QWidget {
 }
 QFrame#Panel {
     background-color: rgba(15, 17, 23, 0.97);
-    border: 1px solid rgba(255, 255, 255, 0.075);
+    border: 1px solid rgba(255, 255, 255, 0.1);
     border-radius: 22px;
+}
+QFrame#Panel[view="expanded"] {
+    border-radius: 18px;
 }
 QLabel {
     background: transparent;
@@ -170,6 +173,10 @@ QPushButton#PillButton:hover {
     background: rgba(59, 130, 246, 0.22);
     border: 1px solid rgba(59, 130, 246, 0.45);
     color: #EDEFF7;
+}
+QPushButton#PillButton:pressed {
+    background: rgba(59, 130, 246, 0.32);
+    border: 1px solid rgba(59, 130, 246, 0.6);
 }
 QPushButton#Tab {
     color: #8D93A6;
