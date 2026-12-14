@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+models/
+cache/
+config.toml
+.env
+sample.wav
+bench_stt.py
+Jimmy.lnk
+dist/
+build/

@@ -1,0 +1,4 @@
+- Make minimal, surgical edits only. Never rewrite entire files.
+- Keep responses under 3 sentences. No summaries unless asked.
+- Do not scan the whole repo; read only the specific file mentioned.
+- Verify syntax/imports in one command after editing.

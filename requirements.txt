@@ -1,0 +1,37 @@
+# Core desktop app
+PySide6>=6.8,<7
+qasync>=0.27
+
+# Web answers
+httpx>=0.27
+requests>=2.31
+ddgs>=9.0
+trafilatura>=1.12
+beautifulsoup4>=4.12
+lxml>=5.2
+markdown>=3.6
+
+# Speech
+faster-whisper>=1.1
+ctranslate2>=4.3
+sounddevice>=0.4.7
+numpy>=1.26,<3
+edge-tts>=6.1
+pygame>=2.5
+pyttsx3>=2.90
+vosk>=0.3.45
+
+# Windows control
+psutil>=5.9
+pycaw>=20240210
+comtypes>=1.2
+screen-brightness-control>=0.23
+pynput>=1.7
+pyperclip>=1.8
+Pillow>=10
+
+# Utilities / tests
+rapidfuzz>=3.9
+dateparser>=1.2
+tomli-w>=1.0
+pytest>=8.0
