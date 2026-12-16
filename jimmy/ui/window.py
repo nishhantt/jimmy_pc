@@ -1,36 +1,35 @@
-"""The main frameless chat window (opens only with the hotkey)."""
+"""The main frameless chat window — Porcelain layout and interactions."""
 from __future__ import annotations
 
 import ctypes
 import html
 import logging
 import os
+import re
+import subprocess
 import threading
+import time
 from urllib.parse import urlparse
 
-from PySide6.QtCore import (
-    QPoint,
-    QPointF,
-    QRect,
-    QSize,
-    Qt,
-    QTimer,
-    Signal,
-)
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
+    QFont,
     QIcon,
+    QKeySequence,
     QPainter,
     QPixmap,
-    QRadialGradient,
+    QShortcut,
 )
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QCheckBox,
+    QFileDialog,
     QFrame,
     QGraphicsDropShadowEffect,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLayout,
@@ -38,6 +37,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QStackedWidget,
     QSystemTrayIcon,
     QVBoxLayout,
@@ -47,28 +47,53 @@ from PySide6.QtWidgets import (
 from .. import paths
 from ..config import Config
 from .bubble import Bubble
+from .icons import icon as make_icon
+from .steps import StepCard
+from .widgets import (
+    ApprovalCard,
+    DropZone,
+    IncomingFileRow,
+    NotifyToggle,
+    QuickActionCard,
+    SentFileRow,
+    TabButton,
+    Toast,
+    TypingIndicator,
+    WorkflowCard,
+    icon_label,
+    repolish,
+)
 
 log = logging.getLogger(__name__)
 
-PILL = QSize(440, 115)
-EXPANDED = QSize(500, 600)
-_TABS = {"chat": 0, "tasks": 1, "clipboard": 2}
+EXPANDED = QSize(548, 644)
+_TABS = {"chat": 0, "tasks": 1, "share": 2}
 
 _STATUS = {
-    "idle": "Ready when you are",
+    "idle": "All done",
     "thinking": "Working on it…",
     "answering": "Answering…",
     "error": "Something went wrong",
 }
+_ACCENT = "#2E49D6"
+_MUTED = "#6D6962"
+_FAINT = "#A39E96"
+_LINE = "#E2DED7"
+_FG = "#1C1B19"
+_WARN = "#B5531C"
+
+_QUICK_ACTIONS = [
+    ("Clean temp", "About 2 GB", "eraser", "clean my pc", "Freed 1.8 GB"),
+    ("Game Mode", "GTA V", "gamepad", "enable game mode", "Game Mode is on"),
+    ("Incognito", "Chrome", "eye-off", "open incognito", "Incognito window open"),
+    ("Flush DNS", "Network", "refresh", "flush dns", "DNS cache flushed"),
+    ("Empty bin", "312 MB", "trash", "empty the recycle bin", "Recycle Bin emptied"),
+    ("Uninstall", "Pick an app", "package", "", "Tell me which app"),
+]
 
 
 def _raise_to_front(widget: QWidget) -> None:
-    """Bring the palette to the foreground from a global hotkey.
-
-    Windows normally forbids a background process from stealing focus.  A
-    hotkey press is an explicit user request, so attach to the foreground
-    thread just long enough to call ``SetForegroundWindow``.
-    """
+    """Bring the palette to the foreground from a global hotkey."""
     try:
         hwnd = int(widget.winId())
         user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -103,29 +128,92 @@ def _telegram_configured() -> bool:
         return False
 
 
+def _type_icon(name: str) -> str:
+    lower = name.lower()
+    if re.search(r"\.(png|jpe?g|heic|gif|webp)$", lower):
+        return "image"
+    if re.search(r"\.(mp4|mov|mkv)$", lower):
+        return "film"
+    if re.search(r"\.(mp3|m4a|wav)$", lower):
+        return "audio"
+    if re.search(r"\.(zip|rar|7z)$", lower):
+        return "archive"
+    if re.search(r"\.(xlsx?|csv)$", lower):
+        return "sheet"
+    return "file"
+
+
+def _relative_time(mtime: float) -> str:
+    diff = max(0.0, time.time() - mtime)
+    if diff < 60:
+        return "just now"
+    if diff < 3600:
+        return f"{int(diff // 60)} min ago"
+    if diff < 86400:
+        return f"{int(diff // 3600)} hr ago"
+    if diff < 172800:
+        return "Yesterday"
+    return time.strftime("%d %b", time.localtime(mtime))
+
+
+def _pretty_task_title(text: str) -> str:
+    clean = " ".join((text or "").strip().split())
+    if not clean:
+        return "Task"
+    lower = clean.lower()
+    if "game mode" in lower or "gta" in lower:
+        return "Gaming prep"
+    if "temp" in lower or "clean" in lower:
+        return "Clean temp files"
+    if "recycle" in lower or "bin" in lower:
+        return "Empty Recycle Bin"
+    if "incognito" in lower:
+        return "Private window"
+    if "uninstall" in lower:
+        return "Uninstall app"
+    return clean[:34] + ("…" if len(clean) > 34 else "")
+
+
 class JimmyWindow(QWidget):
     text_submitted = Signal(str)
     confirm_response = Signal(bool)
     quit_requested = Signal()
     config_requested = Signal()
     quick_action = Signal(str)
+    task_submitted = Signal(str)
+    task_new_requested = Signal()
+    notify_toggled = Signal(bool)
+    step_event = Signal(int, str)
     phone_text = Signal(str)
     phone_file = Signal(str)
     phone_status_text = Signal(str)
+    file_status_text = Signal(str)
+    send_done = Signal(str, bool, str)
 
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.config = config
         self._state = "idle"
-        self._view = "expanded"
         self._confirm_active = False
         self._sources_html = ""
         self._stream_bubble: Bubble | None = None
+        self._typing: TypingIndicator | None = None
+        self._approval: ApprovalCard | None = None
         self._quitting = False
         self._tray_notice_shown = False
         self._auto_scroll = True
         self._width_sync_pending = False
-        self._tabs: dict[str, QPushButton] = {}
+        self._tabs: dict[str, TabButton] = {}
+        self._step_card: StepCard | None = None
+        self._workflow_active = False
+        self._last_task_command = ""
+        self._next_workflow_title = ""
+        self._status_from_demo = False
+        self.task_session_id: int | None = None
+        self.task_messages: list[dict[str, str]] = []
+        self._sent_timers: dict[str, QTimer] = {}
+        self._send_rows_by_path: dict[str, SentFileRow] = {}
+        self._last_phone_text = ""
 
         flags = Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
         if config.get("ui.always_on_top", True):
@@ -136,139 +224,223 @@ class JimmyWindow(QWidget):
         self.setStyleSheet("")
 
         self._build_ui()
+        self.step_event.connect(self.update_step)
+        self.send_done.connect(self._on_send_done)
         self._build_tray()
 
         self.setFixedSize(EXPANDED)
         self._place(EXPANDED)
         self.set_state("idle")
 
+        for sequence, tab in (
+            ("Ctrl+1", "chat"),
+            ("Ctrl+2", "tasks"),
+            ("Ctrl+3", "share"),
+        ):
+            shortcut = QShortcut(QKeySequence(sequence), self)
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(lambda t=tab: self._select(t))
+        escape = QShortcut(QKeySequence("Esc"), self)
+        escape.setContext(Qt.ShortcutContext.WindowShortcut)
+        escape.activated.connect(self.hide_chat)
+
     # ------------------------------------------------------------------
     # UI construction
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setContentsMargins(24, 22, 24, 22)
         outer.setSpacing(0)
 
         self.panel = QFrame()
         self.panel.setObjectName("Panel")
-        self.panel.setProperty("view", "expanded")
         shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(38)
-        shadow.setOffset(0, 10)
-        shadow.setColor(QColor(0, 0, 0, 175))
+        shadow.setBlurRadius(48)
+        shadow.setOffset(0, 14)
+        shadow.setColor(QColor(0, 0, 0, 105))
         self.panel.setGraphicsEffect(shadow)
         outer.addWidget(self.panel)
 
         self.panel_layout = QVBoxLayout(self.panel)
-        self.panel_layout.setContentsMargins(18, 14, 18, 12)
-        self.panel_layout.setSpacing(10)
+        self.panel_layout.setContentsMargins(0, 0, 0, 0)
+        self.panel_layout.setSpacing(0)
 
-        # State 1 — launcher pill --------------------------------------
-        self.pill_widget = QWidget()
-        self._build_pill()
-        self.pill_widget.hide()
-        self.panel_layout.addWidget(self.pill_widget)
-
-        # State 2 — expanded card --------------------------------------
         self.expanded_widget = QWidget()
         expanded = QVBoxLayout(self.expanded_widget)
         expanded.setContentsMargins(0, 0, 0, 0)
-        expanded.setSpacing(9)
-        self.panel_layout.addWidget(self.expanded_widget)
-
-        top = QHBoxLayout()
-        top.setSpacing(6)
-        tab_row = QHBoxLayout()
-        tab_row.setSpacing(4)
-        self._tab_group = QButtonGroup(self)
-        self._tab_group.setExclusive(True)
-        for name in ("Chat", "Tasks", "Clipboard"):
-            tab = QPushButton(name)
-            tab.setObjectName("Tab")
-            tab.setCheckable(True)
-            tab.setCursor(Qt.CursorShape.PointingHandCursor)
-            key = name.lower()
-            tab.clicked.connect(lambda _checked=False, k=key: self._select(k))
-            self._tab_group.addButton(tab)
-            self._tabs[key] = tab
-            tab_row.addWidget(tab)
-        top.addLayout(tab_row, 1)
-
-        self.minimize_button = QPushButton("−")
-        self.minimize_button.setObjectName("Close")
-        self.minimize_button.setToolTip("Minimize to pill")
-        self.minimize_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.minimize_button.clicked.connect(self.show_pill)
-        top.addWidget(self.minimize_button)
-
-        self.hide_button = QPushButton("✕")
-        self.hide_button.setObjectName("Close")
-        self.hide_button.setToolTip("Close Jimmy (Ctrl + J brings it back)")
-        self.hide_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.hide_button.clicked.connect(self.hide_chat)
-        top.addWidget(self.hide_button)
-        expanded.addLayout(top)
+        expanded.setSpacing(0)
+        self.panel_layout.addWidget(self.expanded_widget, 1)
+        self._build_header(expanded)
+        self._build_tabs(expanded)
 
         self.stack = QStackedWidget()
         expanded.addWidget(self.stack, 1)
         self.stack.addWidget(self._build_chat_page())
         self.stack.addWidget(self._build_tasks_page())
-        self.stack.addWidget(self._build_clipboard_page())
+        self.stack.addWidget(self._build_files_page())
+
+        # Hidden compatibility widgets kept for older callers/tests.
+        self.confirm_frame = QFrame(self.panel)
+        self.confirm_frame.setObjectName("Confirm")
+        self.confirm_frame.hide()
+        self.confirm_label = QLabel(self.confirm_frame)
+        self.confirm_label.setObjectName("ConfirmText")
+        self.confirm_no = QPushButton("Deny")
+        self.confirm_yes = QPushButton("Allow once")
+
+        self.expanded_widget.layout().addWidget(self._build_composer())
+
+        self.toast = Toast(self.panel)
         self._select("chat")
 
-    def _build_pill(self) -> None:
-        pill = QVBoxLayout(self.pill_widget)
-        pill.setContentsMargins(0, 0, 0, 0)
-        pill.setSpacing(7)
+    def _build_header(self, expanded: QVBoxLayout) -> None:
+        header = QWidget()
+        top = QHBoxLayout(header)
+        top.setContentsMargins(18, 18, 16, 14)
+        top.setSpacing(12)
+        mark = QLabel("J")
+        mark.setObjectName("Mark")
+        mark.setFixedSize(34, 34)
+        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        top.addWidget(mark)
+        ident = QVBoxLayout()
+        ident.setSpacing(1)
+        name_label = QLabel("Jimmy")
+        name_label.setObjectName("Name")
+        ident.addWidget(name_label)
+        status_row = QHBoxLayout()
+        status_row.setSpacing(7)
+        self.pulse = QLabel()
+        self.pulse.setFixedSize(6, 6)
+        self.pulse.setStyleSheet(f"background: {_ACCENT}; border-radius: 3px;")
+        self._pulse_timer = QTimer(self)
+        self._pulse_timer.setInterval(700)
+        self._pulse_timer.timeout.connect(self._tick_pulse)
+        self._pulse_dim = False
+        status_row.addWidget(self.pulse)
+        self.status_label = QLabel("All done")
+        self.status_label.setObjectName("Status")
+        status_row.addWidget(self.status_label, 1)
+        ident.addLayout(status_row)
+        top.addLayout(ident, 1)
 
-        header = QHBoxLayout()
-        header.setContentsMargins(2, 0, 0, 0)
-        title = QLabel((self.config.get("assistant.name", "Jimmy") or "Jimmy").strip() or "Jimmy")
-        title.setObjectName("Name")
-        header.addWidget(title, 1)
-        close = QPushButton("✕")
-        close.setObjectName("Close")
-        close.setToolTip("Close Jimmy (Ctrl + J brings it back)")
-        close.setCursor(Qt.CursorShape.PointingHandCursor)
-        close.clicked.connect(self.hide_chat)
-        header.addWidget(close)
-        pill.addLayout(header)
+        self.pin_button = QPushButton()
+        self.pin_button.setObjectName("IconBtn")
+        self.pin_button.setFixedSize(30, 30)
+        self.pin_button.setCheckable(True)
+        self.pin_button.setChecked(
+            bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+        )
+        self.pin_button.setIcon(make_icon("pin", _MUTED, 16))
+        self.pin_button.setIconSize(QSize(16, 16))
+        self.pin_button.setToolTip("Pin on top")
+        self.pin_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.pin_button.clicked.connect(self._toggle_pin)
+        top.addWidget(self.pin_button)
 
-        row = QHBoxLayout()
+        self.hide_button = QPushButton()
+        self.hide_button.setObjectName("IconBtn")
+        self.hide_button.setFixedSize(30, 30)
+        self.hide_button.setIcon(make_icon("x", _MUTED, 16))
+        self.hide_button.setIconSize(QSize(16, 16))
+        self.hide_button.setToolTip("Hide Jimmy · Esc")
+        self.hide_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.hide_button.clicked.connect(self.hide_chat)
+        top.addWidget(self.hide_button)
+        expanded.addWidget(header)
+
+    def _build_tabs(self, expanded: QVBoxLayout) -> None:
+        row_widget = QWidget()
+        tab_row = QHBoxLayout(row_widget)
+        tab_row.setContentsMargins(18, 0, 18, 0)
+        tab_row.setSpacing(22)
+        self._tab_group = QButtonGroup(self)
+        self._tab_group.setExclusive(True)
+        specs = (
+            ("chat", "Chat", False, False),
+            ("tasks", "Tasks", True, False),
+            ("share", "Files", False, True),
+        )
+        for key, title, count, dot in specs:
+            tab = TabButton(title, count=count, dot=dot)
+            tab.clicked.connect(lambda _checked=False, k=key: self._select(k))
+            self._tab_group.addButton(tab)
+            self._tabs[key] = tab
+            tab_row.addWidget(tab)
+        tab_row.addStretch(1)
+        expanded.addWidget(row_widget)
+        tab_line = QFrame()
+        tab_line.setObjectName("Divider")
+        tab_line.setFixedHeight(1)
+        expanded.addWidget(tab_line)
+        self._files_dot = self._tabs["share"].dot
+
+    def _build_composer(self) -> QWidget:
+        composer = QFrame()
+        composer.setObjectName("Composer")
+        box = QVBoxLayout(composer)
+        box.setContentsMargins(14, 12, 14, 14)
+        box.setSpacing(0)
+        self.composer_row = QFrame()
+        self.composer_row.setObjectName("ComposerRow")
+        row = QHBoxLayout(self.composer_row)
+        row.setContentsMargins(14, 5, 5, 5)
         row.setSpacing(8)
-        for label, key in (("Chat", "chat"), ("Tasks", "tasks"), ("Clipboard", "clipboard")):
-            button = QPushButton(label)
-            button.setObjectName("PillButton")
-            button.setFixedHeight(38)
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.clicked.connect(lambda _checked=False, k=key: self.show_expanded(k))
-            row.addWidget(button, 1)
-        pill.addLayout(row)
+        self.input = QLineEdit()
+        self.input.setObjectName("Prompt")
+        self.input.setPlaceholderText("Ask Jimmy to do something")
+        self.input.setFixedHeight(34)
+        self.input.returnPressed.connect(self._submit)
+        self.input.textChanged.connect(self._on_input_changed)
+        self.input.installEventFilter(self)
+        row.addWidget(self.input, 1)
+        self.notify_button = NotifyToggle()
+        self.notify_button.toggled.connect(self._on_notify_toggled)
+        row.addWidget(self.notify_button)
+        self.send_button = QPushButton()
+        self.send_button.setObjectName("Send")
+        self.send_button.setFixedSize(34, 34)
+        self.send_button.setIcon(make_icon("arrow-up", "#FFFFFF", 16, 2.0))
+        self.send_button.setIconSize(QSize(16, 16))
+        self.send_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.send_button.setToolTip("Send")
+        self.send_button.setEnabled(False)
+        self.send_button.clicked.connect(self._submit)
+        row.addWidget(self.send_button)
+        box.addWidget(self.composer_row)
+        self.hint_label = QLabel("Phone alerts are off")
+        self.hint_label.setObjectName("HintLine")
+        self.hint_label.setContentsMargins(4, 8, 0, 0)
+        box.addWidget(self.hint_label)
+        self._status_hint = ""
+        return composer
 
     def _build_chat_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(9)
+        layout.setSpacing(0)
 
-        self.status_label = QLabel("Ready")
-        self.status_label.setObjectName("Status")
-        layout.addWidget(self.status_label)
-
-        # Chat area -----------------------------------------------------
         self.chat_scroll = QScrollArea()
         self.chat_scroll.setWidgetResizable(True)
         self.chat_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.chat_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.chat_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.chat_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.chat_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
         self.chat_container = QWidget()
         self.chat_layout = QVBoxLayout(self.chat_container)
-        self.chat_layout.setContentsMargins(1, 2, 6, 2)
-        self.chat_layout.setSpacing(9)
-        # Without this the scroll area squashes bubbles instead of scrolling,
-        # which clips wrapped text inside the newest messages.
+        self.chat_layout.setContentsMargins(18, 16, 14, 16)
+        self.chat_layout.setSpacing(14)
         self.chat_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinAndMaxSize)
+        self._day_label = QLabel(time.strftime("Today, %H:%M"))
+        self._day_label.setObjectName("Day")
+        self._day_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.chat_layout.addWidget(
+            self._day_label, 0, Qt.AlignmentFlag.AlignHCenter
+        )
         self.chat_layout.addStretch(1)
         self.chat_scroll.setWidget(self.chat_container)
         bar = self.chat_scroll.verticalScrollBar()
@@ -276,6 +448,9 @@ class JimmyWindow(QWidget):
         bar.valueChanged.connect(self._on_scroll_value_changed)
         layout.addWidget(self.chat_scroll, 1)
 
+        self.sources_widget = QWidget()
+        sources_row = QHBoxLayout(self.sources_widget)
+        sources_row.setContentsMargins(16, 0, 18, 8)
         self.sources_label = QLabel()
         self.sources_label.setObjectName("Sources")
         self.sources_label.setWordWrap(True)
@@ -285,644 +460,1019 @@ class JimmyWindow(QWidget):
             | Qt.TextInteractionFlag.TextSelectableByMouse
         )
         self.sources_label.setOpenExternalLinks(True)
-        self.sources_label.hide()
-        layout.addWidget(self.sources_label)
-
-        # Confirmation card --------------------------------------------
-        self.confirm_frame = QFrame()
-        self.confirm_frame.setObjectName("Confirm")
-        confirm_layout = QVBoxLayout(self.confirm_frame)
-        confirm_layout.setContentsMargins(14, 11, 14, 11)
-        confirm_layout.setSpacing(8)
-        self.confirm_label = QLabel()
-        self.confirm_label.setObjectName("ConfirmText")
-        self.confirm_label.setWordWrap(True)
-        confirm_layout.addWidget(self.confirm_label)
-        buttons = QHBoxLayout()
-        buttons.setSpacing(8)
-        buttons.addStretch(1)
-        self.confirm_no = QPushButton("Cancel")
-        self.confirm_no.setObjectName("Ghost")
-        self.confirm_no.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.confirm_no.clicked.connect(lambda: self.confirm_response.emit(False))
-        buttons.addWidget(self.confirm_no)
-        self.confirm_yes = QPushButton("Yes, do it")
-        self.confirm_yes.setObjectName("Primary")
-        self.confirm_yes.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.confirm_yes.clicked.connect(lambda: self.confirm_response.emit(True))
-        buttons.addWidget(self.confirm_yes)
-        confirm_layout.addLayout(buttons)
-        self.confirm_frame.hide()
-        layout.addWidget(self.confirm_frame)
-
-        # Composer ------------------------------------------------------
-        self.input_bar = QWidget()
-        input_layout = QHBoxLayout(self.input_bar)
-        input_layout.setContentsMargins(0, 0, 0, 0)
-        input_layout.setSpacing(8)
-        self.input = QLineEdit()
-        self.input.setPlaceholderText("Ask anything, or type a command…")
-        self.input.setClearButtonEnabled(True)
-        self.input.returnPressed.connect(self._submit)
-        input_layout.addWidget(self.input, 1)
-        self.send_button = QPushButton("Send")
-        self.send_button.setObjectName("Primary")
-        self.send_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.send_button.clicked.connect(self._submit)
-        input_layout.addWidget(self.send_button)
-        layout.addWidget(self.input_bar)
-
-        # Footer --------------------------------------------------------
-        self.footer_widget = QWidget()
-        footer = QHBoxLayout(self.footer_widget)
-        footer.setContentsMargins(0, 0, 0, 0)
-        footer.setSpacing(8)
-        self.backend_label = QLabel("Ollama · huihui_ai/llama3.2-abliterate:3b")
-        self.backend_label.setObjectName("Backend")
-        footer.addWidget(self.backend_label, 1)
-        hotkey_display = (
-            (self.config.get("assistant.hotkey", "ctrl+j") or "ctrl+j")
-            .upper()
-            .replace("+", " + ")
-        )
-        self.hint_label = QLabel(f"{hotkey_display} to chat")
-        self.hint_label.setObjectName("Backend")
-        footer.addWidget(self.hint_label)
-        layout.addWidget(self.footer_widget)
+        sources_row.addWidget(self.sources_label)
+        self.sources_widget.hide()
+        layout.addWidget(self.sources_widget)
         return page
 
     def _build_tasks_page(self) -> QWidget:
+        page = QWidget()
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        page_layout.setSpacing(0)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         body = QWidget()
         layout = QVBoxLayout(body)
-        layout.setContentsMargins(1, 2, 6, 2)
-        layout.setSpacing(8)
-        for title, hint, command in (
-            ("Scan PC Temp", "Find temp and cache junk", "scan my pc for junk"),
-            ("Delete Scanned Junk", "Remove what the last scan found", "delete them"),
-            ("GTA V Game Mode", "High performance + Windows Game Mode", "enable game mode"),
-            ("Open Chrome Incognito", "Private browsing window", "open incognito"),
-            ("PC Specs", "CPU, GPU, RAM and storage", "pc specs"),
+        layout.setContentsMargins(18, 16, 14, 16)
+        layout.setSpacing(20)
+
+        self.workflow = WorkflowCard()
+        self.workflow.load_demo()
+        self.workflow.progress.connect(self._on_workflow_progress)
+        self.workflow.toast.connect(self._toast)
+        self.workflow.demo_state.connect(self._on_demo_state)
+        self.workflow.rerun.connect(self._on_workflow_rerun)
+        self.workflow.stop_requested.connect(self._on_workflow_stop_request)
+        layout.addWidget(self.workflow)
+
+        quick_wrap = QWidget()
+        quick_box = QVBoxLayout(quick_wrap)
+        quick_box.setContentsMargins(0, 0, 0, 0)
+        quick_box.setSpacing(8)
+        quick_title = QLabel("Quick actions")
+        quick_title.setObjectName("SectionLabel")
+        quick_title.setContentsMargins(2, 0, 2, 0)
+        quick_box.addWidget(quick_title)
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(8)
+        self._quick_cards: list[QuickActionCard] = []
+        for index, (name, hint, icon_name, command, done) in enumerate(
+            _QUICK_ACTIONS
         ):
-            card = QPushButton(title)
-            card.setObjectName("TaskCard")
-            card.setToolTip(hint)
-            card.setMinimumHeight(48)
-            card.setCursor(Qt.CursorShape.PointingHandCursor)
-            card.clicked.connect(lambda _checked=False, c=command: self.quick_action.emit(c))
-            layout.addWidget(card)
+            card = QuickActionCard(name, hint, icon_name)
+            card.clicked.connect(
+                lambda _checked=False, c=card, cmd=command, msg=done, n=name: self._run_quick_action(
+                    c, cmd, msg, n
+                )
+            )
+            grid.addWidget(card, index // 3, index % 3)
+            self._quick_cards.append(card)
+        quick_box.addLayout(grid)
+        layout.addWidget(quick_wrap)
         layout.addStretch(1)
         scroll.setWidget(body)
-        return scroll
+        page_layout.addWidget(scroll)
 
-    def _build_clipboard_page(self) -> QWidget:
+        # Hidden compatibility layer for task sessions and history tests.
+        self.task_side = QFrame(self)
+        self.task_side.hide()
+        self.task_menu = QPushButton("☰", self)
+        self.task_menu.setObjectName("TaskMenu")
+        self.task_menu.setFixedSize(34, 34)
+        self.task_menu.hide()
+        self.task_scroll = QScrollArea(self)
+        self.task_scroll.hide()
+        self.task_container = QWidget()
+        self.task_log = QVBoxLayout(self.task_container)
+        self.task_log.setContentsMargins(0, 2, 6, 2)
+        self.task_log.setSpacing(8)
+        self.task_log.addStretch(1)
+        self.task_scroll.setWidget(self.task_container)
+        self.task_history_layout = QVBoxLayout()
+        self.task_history_layout.setSpacing(4)
+        self.task_history_buttons: list[QPushButton] = []
+        self.task_input = QLineEdit(self)
+        self.task_input.hide()
+        self.task_input.returnPressed.connect(self._submit_task)
+        return page
+
+    def _build_files_page(self) -> QWidget:
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.files_scroll = scroll
         body = QWidget()
         layout = QVBoxLayout(body)
-        layout.setContentsMargins(1, 2, 6, 2)
-        layout.setSpacing(7)
+        layout.setContentsMargins(18, 16, 14, 16)
+        layout.setSpacing(20)
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
 
-        layout.addWidget(self._section("From Phone"))
-        phone_card = self._card()
-        phone_box = QVBoxLayout(phone_card)
-        phone_box.setContentsMargins(12, 10, 12, 10)
-        phone_box.setSpacing(8)
-        self.phone_preview = QLabel("Waiting for phone sync…")
-        self.phone_preview.setObjectName("Muted")
-        self.phone_preview.setWordWrap(True)
-        self.phone_preview.setAlignment(
-            Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft
-        )
-        self.phone_preview.setMinimumHeight(42)
-        phone_box.addWidget(self.phone_preview)
-        phone_row = QHBoxLayout()
-        phone_row.setSpacing(8)
-        self.copy_button = QPushButton("Copy")
-        self.copy_button.setObjectName("Ghost")
-        self.copy_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.copy_button.clicked.connect(self._copy_phone_preview)
-        phone_row.addWidget(self.copy_button)
-        phone_row.addStretch(1)
-        self.autocopy = QCheckBox("Auto-Copy")
-        self.autocopy.setToolTip("Copy incoming phone text to the clipboard (Ctrl+V)")
-        self.autocopy.setObjectName("Switch")
+        top = QWidget()
+        top_box = QVBoxLayout(top)
+        top_box.setContentsMargins(0, 0, 0, 0)
+        top_box.setSpacing(8)
+        device = QFrame()
+        device.setObjectName("Device")
+        dev_row = QHBoxLayout(device)
+        dev_row.setContentsMargins(12, 12, 12, 12)
+        dev_row.setSpacing(12)
+        dev_badge = QLabel()
+        dev_badge.setObjectName("DeviceIcon")
+        dev_badge.setFixedSize(34, 34)
+        dev_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dev_badge.setPixmap(make_icon("smartphone", _ACCENT, 16).pixmap(16, 16))
+        dev_row.addWidget(dev_badge)
+        dev_info = QVBoxLayout()
+        dev_info.setSpacing(1)
+        dev_name = QLabel("Pixel 8")
+        dev_name.setObjectName("DeviceName")
+        dev_sub = QLabel("Same Wi-Fi · 82% battery")
+        dev_sub.setObjectName("DeviceSub")
+        dev_info.addWidget(dev_name)
+        dev_info.addWidget(dev_sub)
+        dev_row.addLayout(dev_info, 1)
+        live = QHBoxLayout()
+        live.setSpacing(6)
+        live_dot = QLabel()
+        live_dot.setObjectName("LiveDot")
+        live_dot.setFixedSize(6, 6)
+        live_dot.setStyleSheet(f"background: {_ACCENT}; border-radius: 3px;")
+        live.addWidget(live_dot)
+        live_text = QLabel("Connected" if _telegram_configured() else "Not linked")
+        live_text.setObjectName("Live")
+        live.addWidget(live_text)
+        dev_row.addLayout(live)
+        top_box.addWidget(device)
+
+        self.drop_zone = DropZone()
+        self.drop_zone.browse.connect(self._pick_files)
+        self.drop_zone.files_dropped.connect(self._send_files)
+        top_box.addWidget(self.drop_zone)
+        layout.addWidget(top)
+
+        sent_wrap = QWidget()
+        sent_box = QVBoxLayout(sent_wrap)
+        sent_box.setContentsMargins(0, 0, 0, 0)
+        sent_box.setSpacing(8)
+        sent_label = QLabel("Sent")
+        sent_label.setObjectName("SectionLabel")
+        sent_label.setContentsMargins(2, 0, 2, 0)
+        sent_box.addWidget(sent_label)
+        sent_list = QFrame()
+        sent_list.setObjectName("FileList")
+        self.sent_list_layout = QVBoxLayout(sent_list)
+        self.sent_list_layout.setContentsMargins(0, 0, 0, 0)
+        self.sent_list_layout.setSpacing(0)
+        self.sent_empty = QLabel("No files sent yet.")
+        self.sent_empty.setObjectName("Muted")
+        self.sent_empty.setContentsMargins(12, 10, 12, 10)
+        self.sent_list_layout.addWidget(self.sent_empty)
+        sent_box.addWidget(sent_list)
+        layout.addWidget(sent_wrap)
+        self._sent_rows: list[SentFileRow] = []
+
+        incoming_wrap = QWidget()
+        incoming_box = QVBoxLayout(incoming_wrap)
+        incoming_box.setContentsMargins(0, 0, 0, 0)
+        incoming_box.setSpacing(8)
+        incoming_head = QHBoxLayout()
+        incoming_head.setContentsMargins(2, 0, 2, 0)
+        incoming_title = QLabel("From your phone")
+        incoming_title.setObjectName("SectionLabel")
+        incoming_head.addWidget(incoming_title)
+        incoming_head.addStretch(1)
+        open_folder = QPushButton("Open folder")
+        open_folder.setObjectName("LinkButton")
+        open_folder.setCursor(Qt.CursorShape.PointingHandCursor)
+        open_folder.clicked.connect(self._open_drop_folder)
+        incoming_head.addWidget(open_folder)
+        incoming_box.addLayout(incoming_head)
+        incoming_list = QFrame()
+        incoming_list.setObjectName("FileList")
+        self.incoming_layout = QVBoxLayout(incoming_list)
+        self.incoming_layout.setContentsMargins(0, 0, 0, 0)
+        self.incoming_layout.setSpacing(0)
+        incoming_box.addWidget(incoming_list)
+        layout.addWidget(incoming_wrap)
+        layout.addStretch(1)
+        scroll.setWidget(body)
+
+        # Hidden compatibility widgets for the earlier share tests/callers.
+        self.file_send_button = QPushButton("Select & Send File to Phone", self)
+        self.file_send_button.hide()
+        self.file_send_button.clicked.connect(self._pick_files)
+        self.autocopy = QCheckBox("Auto-Copy", self)
         self.autocopy.setChecked(True)
-        self.autocopy.setCursor(Qt.CursorShape.PointingHandCursor)
-        phone_row.addWidget(self.autocopy)
-        phone_box.addLayout(phone_row)
-        layout.addWidget(phone_card)
-
-        layout.addWidget(self._section("Recent Clips (Last 5)"))
-        self.clip_labels: list[QLabel] = []
-        for text in self._recent_clips():
-            row = QFrame()
-            row.setObjectName("ClipRow")
-            row.setMinimumHeight(30)
-            line = QHBoxLayout(row)
-            line.setContentsMargins(10, 5, 10, 5)
-            label = QLabel(text)
-            label.setObjectName("Muted")
-            label.setWordWrap(True)
-            label.setMinimumWidth(0)
-            line.addWidget(label, 1)
-            layout.addWidget(row)
-            self.clip_labels.append(label)
-
-        layout.addWidget(self._section("Send to Phone"))
-        send_card = self._card()
-        send_box = QVBoxLayout(send_card)
-        send_box.setContentsMargins(12, 10, 12, 10)
-        send_box.setSpacing(8)
-        self.phone_input = QLineEdit()
-        self.phone_input.setPlaceholderText("Quick text to send…")
-        self.phone_input.returnPressed.connect(self._push_quick_text)
-        send_box.addWidget(self.phone_input)
-        self.push_button = QPushButton("Push PC Clipboard to Phone")
-        self.push_button.setObjectName("Primary")
-        self.push_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.autocopy.hide()
+        self.phone_preview = QLabel(self)
+        self.phone_preview.hide()
+        self.copy_button = QPushButton("Copy", self)
+        self.copy_button.hide()
+        self.copy_button.clicked.connect(self._copy_phone_preview)
+        self.push_button = QPushButton("Push PC Clipboard to Phone", self)
+        self.push_button.hide()
         self.push_button.clicked.connect(self._push_clipboard)
-        send_box.addWidget(self.push_button)
-        drop_button = QPushButton("Open Drop Folder")
-        drop_button.setObjectName("Ghost")
-        drop_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        drop_button.clicked.connect(self._open_drop_folder)
-        send_box.addWidget(drop_button)
-        self.phone_status = QLabel(
-            "Connected to Telegram"
-            if _telegram_configured()
-            else "Add TELEGRAM_BOT_TOKEN & TELEGRAM_USER_ID in .env"
-        )
-        self.phone_status.setObjectName("Muted")
-        send_box.addWidget(self.phone_status)
-        layout.addWidget(send_card)
+        self.phone_input = QLineEdit(self)
+        self.phone_input.hide()
+        self.phone_input.returnPressed.connect(self._push_quick_text)
+        self.file_status = QLabel(self)
+        self.file_status.hide()
+        self.sent_status = QLabel(self)
+        self.sent_status.hide()
+        self.phone_status = QLabel(self)
+        self.phone_status.hide()
+        self.received_rows = QVBoxLayout()
+        self.received_empty = QLabel(self)
+        self.received_empty.hide()
+        self.backend_label = QLabel(self)
+        self.backend_label.hide()
 
         self.phone_text.connect(self._show_phone_text)
         self.phone_file.connect(self._show_saved_file)
         self.phone_status_text.connect(self._set_phone_status)
-
-        layout.addStretch(1)
-        scroll.setWidget(body)
+        self.file_status_text.connect(self._set_file_status)
+        self.refresh_received_files()
         return scroll
 
-    @staticmethod
-    def _card() -> QFrame:
-        card = QFrame()
-        card.setObjectName("Card")
-        return card
+    def eventFilter(self, watched, event):  # noqa: N802
+        if watched is self.input and event.type() in (
+            QEvent.Type.FocusIn,
+            QEvent.Type.FocusOut,
+        ):
+            self.composer_row.setProperty(
+                "focused", event.type() == QEvent.Type.FocusIn
+            )
+            repolish(self.composer_row)
+        return super().eventFilter(watched, event)
 
-    @staticmethod
-    def _section(text: str) -> QLabel:
-        label = QLabel(text)
-        label.setObjectName("CardTitle")
-        return label
+    # ------------------------------------------------------------------
+    # Navigation, window behaviour, notifications
+    # ------------------------------------------------------------------
+    def _select(self, key: str) -> None:
+        if key == "files":
+            key = "share"
+        if key not in _TABS:
+            key = "chat"
+        self.stack.setCurrentIndex(_TABS[key])
+        for name, tab in self._tabs.items():
+            tab.setChecked(name == key)
+            tab.set_active(name == key)
+        if key == "share":
+            self.refresh_received_files()
 
-    @staticmethod
-    def _recent_clips() -> list[str]:
+    def show_expanded(self, tab: str = "chat") -> None:
+        self._select(tab)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        if self.config.get("ui.always_on_top", True):
+            _raise_to_front(self)
+        if self.stack.currentIndex() == 0:
+            self.input.setFocus()
+
+    def show_window(self) -> None:
+        self.show_expanded("share" if self.stack.currentIndex() == 2 else (
+            "tasks" if self.stack.currentIndex() == 1 else "chat"
+        ))
+
+    def show_chat(self) -> None:
+        self.show_expanded("chat")
+        self._scroll_bottom()
+
+    def hide_chat(self) -> None:
+        if self._quitting:
+            return
+        self.hide()
+        self._notify_hidden()
+
+    def toggle_chat(self) -> None:
+        if self.isVisible() and self.isActiveWindow():
+            self.hide_chat()
+        else:
+            self.show_chat()
+
+    def _toggle_pin(self, checked: bool) -> None:
+        pos = self.pos()
+        was_visible = self.isVisible()
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, bool(checked))
+        self.pin_button.setIcon(make_icon("pin", _ACCENT if checked else _MUTED, 16))
+        if was_visible:
+            self.show()
+            self.move(pos)
+            if checked:
+                _raise_to_front(self)
+
+    def _on_input_changed(self, text: str) -> None:
+        self.send_button.setEnabled(bool((text or "").strip()))
+
+    def _submit(self) -> None:
+        if self._quitting:
+            return
+        text = (self.input.text() or "").strip()
+        if not text:
+            return
+        self.input.clear()
+        self.text_submitted.emit(text)
+
+    def _submit_task(self) -> None:
+        if self._quitting:
+            return
+        text = (self.task_input.text() or "").strip()
+        if not text:
+            return
+        self.task_input.clear()
+        self.task_submitted.emit(text)
+
+    def _on_notify_toggled(self, checked: bool) -> None:
+        self._apply_notify(checked)
+        self.notify_toggled.emit(bool(checked))
+
+    def _apply_notify(self, enabled: bool) -> None:
+        self.workflow.set_notify_state(bool(enabled))
+        self.hint_label.setText(
+            "Phone alerts are on · one short text when a task finishes"
+            if enabled
+            else "Phone alerts are off"
+        )
+        self.hint_label.setToolTip(self._status_hint)
+
+    def set_notify(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        self.notify_button.blockSignals(True)
+        self.notify_button.setChecked(enabled)
+        self.notify_button.blockSignals(False)
+        self.notify_button._sync(enabled)
+        self._apply_notify(enabled)
+
+    def set_status_hint(self, text: str) -> None:
+        self._status_hint = (text or "").strip()
+        self.hint_label.setToolTip(self._status_hint)
+
+    def set_backend(self, text: str) -> None:
+        self.backend_label.setText(text or "")
+        self.status_label.setToolTip(text or "")
+
+    def open_config(self) -> None:
         try:
-            from ..core import system
+            path = self.config.path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                self.config.save()
+            os.startfile(str(path))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Could not open config: %s", exc)
 
-            current = " ".join((system.clipboard_get() or "").split())
-        except Exception:
-            current = ""
-        return [current[:80] if current else "No clips yet"] + ["—"] * 4
+    # ------------------------------------------------------------------
+    # State, pulse, quick actions, workflow
+    # ------------------------------------------------------------------
+    def set_state(self, state: str) -> None:
+        self._state = state
+        if self._status_from_demo and state == "idle":
+            return
+        self.status_label.setText(_STATUS.get(state, state.replace("_", " ").title()))
+        if state in ("thinking", "answering"):
+            self._start_pulse()
+            if self._stream_bubble is None:
+                self._show_typing()
+        else:
+            self._stop_pulse()
+            self.hide_typing()
 
-    # -- clipboard tab (Telegram bridge) --------------------------------
-    def _show_phone_text(self, text: str) -> None:
-        """Run on the UI thread via the phone_text signal."""
-        self.phone_preview.setText(text)
-        self._prepend_clip(text)
-        if self.autocopy.isChecked():
-            try:
-                import pyperclip
+    def _start_pulse(self) -> None:
+        if not self._pulse_timer.isActive():
+            self._pulse_timer.start()
 
-                pyperclip.copy(text)
-            except Exception as exc:
-                log.debug("auto-copy from phone failed: %s", exc)
+    def _stop_pulse(self) -> None:
+        self._pulse_timer.stop()
+        self._pulse_dim = False
+        self.pulse.setStyleSheet(f"background: {_ACCENT}; border-radius: 3px;")
 
-    def _prepend_clip(self, text: str) -> None:
-        text = " ".join(text.split())[:80] or "No clips yet"
-        for index in range(len(self.clip_labels) - 1, 0, -1):
-            self.clip_labels[index].setText(self.clip_labels[index - 1].text())
-        self.clip_labels[0].setText(text)
+    def _tick_pulse(self) -> None:
+        self._pulse_dim = not self._pulse_dim
+        color = "#B9C4F2" if self._pulse_dim else _ACCENT
+        self.pulse.setStyleSheet(f"background: {color}; border-radius: 3px;")
 
-    def _show_saved_file(self, name: str) -> None:
-        self.phone_status.setText(f"Saved: {name}")
+    def _on_demo_state(self, running: bool) -> None:
+        self._status_from_demo = bool(running)
+        if running:
+            self.status_label.setText("Working on it…")
+            self._start_pulse()
+        else:
+            self.status_label.setText(_STATUS.get(self._state, "All done"))
+            if self._state not in ("thinking", "answering"):
+                self._stop_pulse()
 
-    def _set_phone_status(self, text: str) -> None:
-        self.phone_status.setText(text)
-        if text == "Sent to phone":
-            self._flash_button(self.push_button, "Sent!")
+    def _on_workflow_progress(self, done: int, total: int, running: bool) -> None:
+        self._tabs["tasks"].set_count(f"{done}/{total}", running and total > 0)
+        if self._status_from_demo and not running:
+            self._status_from_demo = False
+            self.status_label.setText(_STATUS.get(self._state, "All done"))
 
+    def _run_quick_action(
+        self, card: QuickActionCard, command: str, done_msg: str, name: str
+    ) -> None:
+        if card.is_busy():
+            return
+        if not command:
+            self._toast("Tell me which app to uninstall")
+            self.show_chat()
+            self.input.setText("uninstall ")
+            self.input.setFocus()
+            return
+        card.set_state("busy")
+        self._last_task_command = command
+        self._next_workflow_title = _pretty_task_title(command)
+        self.task_submitted.emit(command)
+        QTimer.singleShot(900, lambda: self._finish_quick(card, done_msg))
+
+    def _finish_quick(self, card: QuickActionCard, done_msg: str) -> None:
+        card.set_state("ok")
+        self._toast(done_msg)
+        QTimer.singleShot(1300, lambda: card.set_state("idle"))
+
+    def _toast(self, message: str) -> None:
+        self.toast.show_message(message)
+
+    def _on_workflow_rerun(self) -> None:
+        if self._last_task_command:
+            self.task_submitted.emit(self._last_task_command)
+        else:
+            self._toast("Nothing to run yet")
+
+    def _on_workflow_stop_request(self) -> None:
+        self._toast("Stopped")
+
+    def begin_steps(self, steps: list[str], view: str = "chat") -> None:
+        labels = [str(step) for step in (steps or [])]
+        if not labels:
+            labels = ["Working on it"]
+        self._workflow_active = True
+        if view == "tasks":
+            title = self._next_workflow_title or _pretty_task_title(
+                self._last_task_command or labels[0]
+            )
+        else:
+            title = _pretty_task_title(labels[0])
+        self._next_workflow_title = ""
+        self.workflow.start_real(title, labels)
+
+    def update_step(self, index: int, state: str) -> None:
+        mapped = "active" if state in ("running", "active") else state
+        self.workflow.update_real_step(index, mapped)
+
+    def end_steps(self) -> None:
+        if self._workflow_active or self.workflow.has_real_steps():
+            self._workflow_active = False
+            self.workflow.finish_real()
+
+    # ------------------------------------------------------------------
+    # Inline approval card
+    # ------------------------------------------------------------------
+    @property
+    def confirm_active(self) -> bool:
+        return self._confirm_active
+
+    def show_confirm(self, hint: str, command: str = "") -> None:
+        self.hide_confirm()
+        self._confirm_active = True
+        sub = "Needs your approval · Allow once to continue"
+        card = ApprovalCard(hint or "Are you sure?", sub, command)
+        card.decided.connect(self._resolve_confirm)
+        self._approval = card
+        self._insert_chat(card)
+        self._confirm_hint = hint or "Are you sure?"
+        self._scroll_bottom()
+
+    def _resolve_confirm(self, accepted: bool) -> None:
+        if self._quitting:
+            return
+        self.hide_confirm()
+        self.confirm_response.emit(bool(accepted))
+
+    def hide_confirm(self) -> None:
+        self._confirm_active = False
+        card = self._approval
+        self._approval = None
+        if card is not None:
+            self.chat_layout.removeWidget(card)
+            card.setParent(None)
+            card.deleteLater()
+        self.confirm_frame.hide()
+
+    # ------------------------------------------------------------------
+    # Chat thread
+    # ------------------------------------------------------------------
+    def _content_width_for(self, role: str) -> int:
+        viewport = max(260, self.chat_scroll.viewport().width() - 32)
+        total = max(220, int(viewport * 0.86))
+        # User bubbles include horizontal padding (border-box) and wrap a little earlier.
+        return max(220, total - 64) if role == "user" else total
+
+    def _insert_chat(self, widget: QWidget) -> None:
+        alignment = Qt.AlignmentFlag(0)
+        if isinstance(widget, Bubble):
+            alignment = (
+                Qt.AlignmentFlag.AlignRight
+                if widget.role == "user"
+                else Qt.AlignmentFlag.AlignLeft
+            )
+        else:
+            alignment = Qt.AlignmentFlag.AlignLeft
+        self.chat_layout.insertWidget(
+            max(1, self.chat_layout.count() - 1), widget, 0, alignment
+        )
+        widget.show()
+
+    def _sync_bubble_widths(self) -> None:
+        for index in range(self.chat_layout.count()):
+            widget = self.chat_layout.itemAt(index).widget()
+            if isinstance(widget, Bubble):
+                widget.set_max_content_width(self._content_width_for(widget.role))
+
+    def add_user_message(self, text: str) -> None:
+        self.hide_typing()
+        bubble = Bubble("user", text)
+        bubble.set_max_content_width(self._content_width_for("user"))
+        self._insert_chat(bubble)
+        self._scroll_bottom()
+
+    def add_assistant_message(self, text: str) -> None:
+        self.hide_typing()
+        bubble = Bubble("assistant", text)
+        bubble.set_max_content_width(self._content_width_for("assistant"))
+        self._insert_chat(bubble)
+        self._scroll_bottom()
+
+    def begin_assistant(self) -> Bubble:
+        self.hide_typing()
+        bubble = Bubble("assistant", "")
+        bubble.set_max_content_width(self._content_width_for("assistant"))
+        bubble.set_streaming(True)
+        self._insert_chat(bubble)
+        self._stream_bubble = bubble
+        self._scroll_bottom()
+        return bubble
+
+    def append_answer(self, delta: str) -> None:
+        bubble = self._stream_bubble or self.begin_assistant()
+        bubble.append(delta or "")
+        self._scroll_bottom()
+
+    def finish_answer(self, text: str) -> None:
+        self.hide_typing()
+        bubble = self._stream_bubble
+        self._stream_bubble = None
+        final = (text or "").strip()
+        if bubble is not None:
+            bubble.set_streaming(False)
+            if final:
+                bubble.set_markdown(final)
+            elif not bubble.text().strip():
+                self.chat_layout.removeWidget(bubble)
+                bubble.deleteLater()
+        elif final:
+            self.add_assistant_message(final)
+        self._scroll_bottom()
+
+    def load_history(self, rows: list[dict]) -> None:
+        self.clear_chat()
+        for row in rows or []:
+            role = row.get("role", "assistant")
+            text = row.get("text", "")
+            if role not in ("user", "assistant") or not text:
+                continue
+            bubble = Bubble(role, text)
+            bubble.set_max_content_width(self._content_width_for(role))
+            self._insert_chat(bubble)
+        self._auto_scroll = True
+        self._scroll_bottom()
+        QTimer.singleShot(0, self._scroll_bottom)
+
+    def clear_chat(self) -> None:
+        self.hide_typing()
+        self.hide_confirm()
+        self._stream_bubble = None
+        for index in range(self.chat_layout.count() - 1, -1, -1):
+            widget = self.chat_layout.itemAt(index).widget()
+            if widget is not None and widget is not self._day_label:
+                self.chat_layout.takeAt(index)
+                widget.setParent(None)
+                widget.deleteLater()
+        self._auto_scroll = True
+
+    def set_sources(self, sources) -> None:
+        rows = []
+        for source in sources or []:
+            if isinstance(source, dict):
+                url = source.get("url") or source.get("href") or ""
+                title = source.get("title") or source.get("name") or url
+            else:
+                url = str(source)
+                title = url
+            if not url:
+                continue
+            rows.append(
+                f'<a href="{html.escape(url, quote=True)}" '
+                f'style="color:{_ACCENT};text-decoration:none">'
+                f"{html.escape(str(title))}</a>"
+            )
+        if not rows:
+            self._sources_html = ""
+            self.sources_label.clear()
+            self.sources_widget.hide()
+            return
+        self._sources_html = " · ".join(rows)
+        self.sources_label.setText(
+            f"<span style='color:{_MUTED}'>Sources</span>&nbsp;&nbsp;{self._sources_html}"
+        )
+        self.sources_widget.show()
+
+    def _show_typing(self) -> None:
+        if self._typing is not None:
+            return
+        self._typing = TypingIndicator()
+        self._insert_chat(self._typing)
+        self._scroll_bottom()
+
+    def hide_typing(self) -> None:
+        typing = self._typing
+        self._typing = None
+        if typing is not None:
+            typing.stop()
+            self.chat_layout.removeWidget(typing)
+            typing.setParent(None)
+            typing.deleteLater()
+
+    def _scroll_bottom(self) -> None:
+        bar = self.chat_scroll.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def _on_scroll_range_changed(self, _minimum: int, _maximum: int) -> None:
+        if self._auto_scroll:
+            QTimer.singleShot(0, self._scroll_bottom)
+
+    def _on_scroll_value_changed(self, value: int) -> None:
+        bar = self.chat_scroll.verticalScrollBar()
+        self._auto_scroll = value >= max(0, bar.maximum() - 4)
+
+    # ------------------------------------------------------------------
+    # Task session compatibility (hidden side/log)
+    # ------------------------------------------------------------------
+    def _clear_task_log(self) -> None:
+        for index in range(self.task_log.count() - 1, -1, -1):
+            widget = self.task_log.itemAt(index).widget()
+            if widget is not None:
+                self.task_log.takeAt(index)
+                widget.setParent(None)
+                widget.deleteLater()
+
+    def add_task_message(self, role: str, text: str) -> None:
+        self.task_messages.append({"role": role, "text": text})
+        label = QLabel(text)
+        label.setWordWrap(True)
+        self.task_log.insertWidget(max(0, self.task_log.count() - 1), label)
+        label.hide()
+
+    def open_task_session(self, session: dict) -> None:
+        if not isinstance(session, dict):
+            return
+        self._clear_task_log()
+        self.task_session_id = session.get("id")
+        self.task_messages = [
+            {"role": str(m.get("role", "assistant")), "text": str(m.get("text", ""))}
+            for m in (session.get("messages") or [])
+            if isinstance(m, dict)
+        ]
+        for message in self.task_messages:
+            label = QLabel(message["text"])
+            label.setWordWrap(True)
+            self.task_log.insertWidget(max(0, self.task_log.count() - 1), label)
+            label.hide()
+        title = session.get("title") or ""
+        if title:
+            self._next_workflow_title = _pretty_task_title(title)
+
+    def _new_task(self) -> None:
+        self._clear_task_log()
+        self.task_messages = []
+        self.task_session_id = None
+        self._next_workflow_title = ""
+        self._last_task_command = ""
+        self.task_new_requested.emit()
+
+    def set_task_sessions(self, sessions: list[dict]) -> None:
+        for button in self.task_history_buttons:
+            button.setParent(None)
+            button.deleteLater()
+        self.task_history_buttons = []
+        self._task_session_list = list(sessions or [])
+        for session in self._task_session_list:
+            title = str(session.get("title") or "Task")
+            button = QPushButton(title)
+            button.setObjectName("TaskHistory")
+            button.clicked.connect(
+                lambda _checked=False, s=session: self.open_task_session(s)
+            )
+            self.task_history_layout.addWidget(button)
+            self.task_history_buttons.append(button)
+
+    # ------------------------------------------------------------------
+    # Files tab: send, receive, open
+    # ------------------------------------------------------------------
     @staticmethod
-    def _flash_button(button: QPushButton, text: str) -> None:
-        original = button.text()
-        button.setText(text)
-        QTimer.singleShot(1400, lambda: button.setText(original))
+    def _format_size(size: int) -> str:
+        size = max(0, int(size or 0))
+        if size < 1024:
+            return f"{size} B"
+        if size < 1024 * 1024:
+            return f"{max(1, round(size / 1024))} KB"
+        return f"{size / (1024 * 1024):.1f} MB"
+
+    def _pick_files(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(self, "Send to phone")
+        if paths:
+            self._send_files(paths)
+
+    def _send_files(self, paths: list[str]) -> None:
+        for path in paths or []:
+            try:
+                source = str(path)
+                if not os.path.isfile(source):
+                    continue
+                name = os.path.basename(source)
+                size_text = self._format_size(os.path.getsize(source))
+            except OSError:
+                continue
+            row = SentFileRow(name, size_text, _type_icon(name))
+            row.set_progress(8)
+            self.sent_list_layout.insertWidget(0, row)
+            self.sent_empty.hide()
+            self._sent_rows.append(row)
+            self._send_rows_by_path[source] = row
+            timer = QTimer(self)
+            timer.setInterval(70)
+            progress = [8]
+
+            def tick(p=progress, r=row, t=timer):
+                if not t.isActive():
+                    return
+                p[0] = min(92, p[0] + 11)
+                r.set_progress(p[0])
+                if p[0] >= 92:
+                    t.stop()
+
+            timer.timeout.connect(tick)
+            timer.start()
+            self._sent_timers[source] = timer
+            self._set_file_status(f"Sending {name}…")
+
+            def worker(src=source):
+                try:
+                    from tools import telegram_bridge
+
+                    ok, message = telegram_bridge.send_document(src)
+                except Exception as exc:  # noqa: BLE001
+                    ok, message = False, str(exc)
+                self.send_done.emit(src, bool(ok), message or "")
+
+            threading.Thread(target=worker, daemon=True).start()
+
+    def _on_send_done(self, path: str, ok: bool, message: str) -> None:
+        timer = self._sent_timers.pop(path, None)
+        if timer is not None:
+            timer.stop()
+            timer.deleteLater()
+        row = self._send_rows_by_path.pop(path, None)
+        if row is None:
+            return
+        if ok:
+            row.set_progress(100)
+            row.set_delivered()
+            self._toast(message or f"Sent {os.path.basename(path)} to your phone")
+        else:
+            row.set_error("Failed")
+            self._toast(message or "Couldn't send that file")
+        self._set_file_status(message)
+
+    def refresh_received_files(self) -> None:
+        if not hasattr(self, "incoming_layout"):
+            return
+        for index in range(self.incoming_layout.count() - 1, -1, -1):
+            widget = self.incoming_layout.itemAt(index).widget()
+            if widget is not None:
+                self.incoming_layout.takeAt(index)
+                widget.setParent(None)
+                widget.deleteLater()
+        try:
+            from tools import telegram_bridge
+
+            rows = telegram_bridge.recent_files(20)
+        except Exception:
+            rows = []
+        if not rows:
+            empty = QLabel("Nothing received yet.")
+            empty.setObjectName("Muted")
+            empty.setContentsMargins(12, 10, 12, 10)
+            self.incoming_layout.addWidget(empty)
+        else:
+            for pos, item in enumerate(rows):
+                path = str(item.get("path") or "")
+                name = str(item.get("name") or os.path.basename(path))
+                sub = (
+                    f"{self._format_size(item.get('size', 0))} · "
+                    f"{_relative_time(float(item.get('mtime') or 0))}"
+                )
+                if pos:
+                    sep = QFrame()
+                    sep.setObjectName("FileSep")
+                    sep.setFixedHeight(1)
+                    self.incoming_layout.addWidget(sep)
+                row = IncomingFileRow(
+                    name,
+                    sub,
+                    _type_icon(name),
+                    lambda _=False, p=path: self._open_file(p),
+                    lambda _=False, p=path: self._reveal_file(p),
+                )
+                self.incoming_layout.addWidget(row)
+        self._files_dot.setVisible(bool(rows))
+
+    def _open_file(self, path: str) -> None:
+        try:
+            if not os.path.exists(path):
+                self._toast("That file is no longer there")
+                return
+            os.startfile(path)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Could not open file: %s", exc)
+            self._toast("Couldn't open that file")
+
+    def _reveal_file(self, path: str) -> None:
+        try:
+            subprocess.Popen(["explorer", f"/select,{os.path.normpath(path)}"])
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Could not reveal file: %s", exc)
+
+    def _open_drop_folder(self) -> None:
+        try:
+            from tools import telegram_bridge
+
+            folder = telegram_bridge.DROP_DIR
+            folder.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(folder))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Could not open drop folder: %s", exc)
+            self._toast("Couldn't open the TelegramDrop folder")
+
+    def _show_phone_text(self, text: str) -> None:
+        if self._quitting or not (text or "").strip():
+            return
+        message = text.strip()
+        self._last_phone_text = message
+        self.add_user_message(message)
+        self.text_submitted.emit(message)
+
+    def _show_saved_file(self, path: str) -> None:
+        name = os.path.basename(path or "")
+        self.refresh_received_files()
+        if name:
+            self.add_assistant_message(f"Saved `{name}` from your phone.")
+            self._toast(f"Saved {name}")
+
+    def _set_phone_status(self, message: str) -> None:
+        self.phone_status.setText(message or "")
+        if message:
+            self._toast(message)
+
+    def _set_file_status(self, message: str) -> None:
+        self.file_status.setText(message or "")
+        self.sent_status.setText(message or "")
 
     def _copy_phone_preview(self) -> None:
-        try:
-            from ..core import system
-
-            system.clipboard_set(self.phone_preview.text())
-            self._flash_button(self.copy_button, "Copied!")
-        except Exception as exc:
-            log.debug("phone preview copy failed: %s", exc)
+        if getattr(self, "_last_phone_text", ""):
+            QApplication.clipboard().setText(self._last_phone_text)
+            self._toast("Copied to clipboard")
 
     def _push_clipboard(self) -> None:
-        try:
-            from ..core import system
+        text = QApplication.clipboard().text().strip()
+        if not text:
+            self._toast("Clipboard is empty")
+            return
 
-            text = system.clipboard_get()
-        except Exception:
-            text = ""
-        self.on_send_to_phone(text or self.phone_preview.text())
+        def worker():
+            try:
+                from tools import telegram_bridge
+
+                ok = telegram_bridge.send_message(text)
+                self.phone_status_text.emit(
+                    "Clipboard sent to your phone" if ok else "Couldn't send to your phone"
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.phone_status_text.emit(str(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _push_quick_text(self) -> None:
-        text = self.phone_input.text().strip()
+        text = (self.phone_input.text() or "").strip()
         if not text:
             return
         self.phone_input.clear()
-        self.on_send_to_phone(text)
 
-    def on_send_to_phone(self, text: str) -> None:
-        """Send through Telegram without blocking the UI thread."""
-        if not text.strip():
-            self.phone_status.setText("Nothing to send.")
-            return
-        if not _telegram_configured():
-            self.phone_status.setText(
-                "Add TELEGRAM_BOT_TOKEN & TELEGRAM_USER_ID in .env"
-            )
-            return
-        self.phone_status.setText("Sending…")
-        threading.Thread(
-            target=self._send_to_phone, args=(text,), daemon=True, name="telegram-send"
-        ).start()
+        def worker(message=text):
+            try:
+                from tools import telegram_bridge
 
-    def _send_to_phone(self, text: str) -> None:
-        from tools import telegram_bridge
+                ok = telegram_bridge.send_message(message)
+                self.phone_status_text.emit(
+                    "Text sent to your phone" if ok else "Couldn't send to your phone"
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.phone_status_text.emit(str(exc))
 
-        ok = telegram_bridge.send_message(text)
-        self.phone_status_text.emit(
-            "Sent to phone" if ok else "Couldn't reach Telegram. Check the token."
-        )
-
-    def _open_drop_folder(self) -> None:
-        folder = r"C:\Users\Nishant\Downloads\TelegramDrop"
-        try:
-            os.makedirs(folder, exist_ok=True)
-            from ..core import system
-
-            system.open_path(folder)
-        except Exception as exc:
-            log.debug("could not open drop folder: %s", exc)
+        threading.Thread(target=worker, daemon=True).start()
 
     # ------------------------------------------------------------------
-    def _build_tray(self) -> None:
-        self.tray: QSystemTrayIcon | None = None
-        if not QSystemTrayIcon.isSystemTrayAvailable():
-            return
-        icon = self._make_icon()
-        self.tray = QSystemTrayIcon(icon, self)
-        self.tray.setToolTip("Jimmy — your desktop assistant")
-        menu = QMenu()
-        hint_action = QAction("Open chat: Ctrl + J", menu)
-        hint_action.setEnabled(False)
-        menu.addAction(hint_action)
-        menu.addSeparator()
-        settings_action = QAction("Open settings", menu)
-        settings_action.triggered.connect(lambda *_: self.config_requested.emit())
-        menu.addAction(settings_action)
-        menu.addSeparator()
-        quit_action = QAction("Quit Jimmy", menu)
-        quit_action.triggered.connect(lambda *_: self.quit_requested.emit())
-        menu.addAction(quit_action)
-        self.tray.setContextMenu(menu)
-        self.tray.activated.connect(self._tray_activated)
-        self.tray.show()
-
+    # Tray, placement, shutdown
+    # ------------------------------------------------------------------
     @staticmethod
     def _make_icon() -> QIcon:
         pixmap = QPixmap(64, 64)
         pixmap.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        gradient = QRadialGradient(QPointF(30, 28), 32)
-        gradient.setColorAt(0.0, QColor("#8EF3FF"))
-        gradient.setColorAt(0.45, QColor("#6C8CFF"))
-        gradient.setColorAt(0.8, QColor("#B85CFF"))
-        gradient.setColorAt(1.0, QColor(0, 0, 0, 0))
-        painter.setBrush(gradient)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(3, 3, 58, 58)
+        painter.setBrush(QColor(_ACCENT))
+        painter.drawRoundedRect(QRect(4, 4, 56, 56), 14, 14)
+        painter.setPen(QColor("#FFFFFF"))
+        font = QFont("Segoe UI", 30)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.drawText(QRect(4, 4, 56, 56), Qt.AlignmentFlag.AlignCenter, "J")
         painter.end()
         return QIcon(pixmap)
 
-    def _tray_activated(self, reason) -> None:
+    def _build_tray(self) -> None:
+        self.tray: QSystemTrayIcon | None = None
+        try:
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                return
+            tray = QSystemTrayIcon(self._make_icon(), self)
+            tray.setToolTip("Jimmy")
+            menu = QMenu(self)
+            menu.setObjectName("TrayMenu")
+            show_action = QAction("Show Jimmy", menu)
+            show_action.triggered.connect(self.show_chat)
+            menu.addAction(show_action)
+            config_action = QAction("Settings", menu)
+            config_action.triggered.connect(self.open_config)
+            menu.addAction(config_action)
+            menu.addSeparator()
+            quit_action = QAction("Quit Jimmy", menu)
+            quit_action.triggered.connect(self.quit_requested.emit)
+            menu.addAction(quit_action)
+            tray.setContextMenu(menu)
+            tray.activated.connect(self._on_tray_activated)
+            tray.show()
+            self.tray = tray
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Tray unavailable: %s", exc)
+            self.tray = None
+
+    def _on_tray_activated(self, reason) -> None:
         if reason in (
             QSystemTrayIcon.ActivationReason.Trigger,
             QSystemTrayIcon.ActivationReason.DoubleClick,
         ):
-            # Respect hotkey-only opening; tray icon does not pop the UI.
-            return
+            self.show_chat()
 
-    # ------------------------------------------------------------------
-    # Placement + open/close
-    # ------------------------------------------------------------------
-    def _target_rect(self, size: QSize) -> QRect:
-        screen = QApplication.primaryScreen()
-        if screen is None:
-            return QRect(QPoint(0, 0), size)
-        geo = screen.availableGeometry()
-        x = geo.x() + (geo.width() - size.width()) // 2
-        y = geo.y() + (geo.height() - size.height()) // 2
-        return QRect(QPoint(x, y), size)
+    def _notify_hidden(self) -> None:
+        if self._tray_notice_shown or self.tray is None:
+            return
+        try:
+            self._tray_notice_shown = True
+            self.tray.showMessage(
+                "Jimmy is still running",
+                "Press Ctrl+J or click the tray icon to open him again.",
+                QSystemTrayIcon.MessageIcon.Information,
+                3000,
+            )
+        except Exception:
+            pass
 
     def _place(self, size: QSize) -> None:
-        self.setFixedSize(size)
-        self.setGeometry(self._target_rect(size))
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            self.move(120, 80)
+            return
+        area = screen.availableGeometry()
+        x = area.x() + (area.width() - size.width()) // 2
+        y = area.y() + (area.height() - size.height()) // 2 - 10
+        self.move(max(area.x(), x), max(area.y(), y))
 
-    def _set_view(self, expanded: bool) -> None:
-        self._view = "expanded" if expanded else "pill"
-        self.panel.setProperty("view", self._view)
-        self.panel.style().unpolish(self.panel)
-        self.panel.style().polish(self.panel)
-        self.pill_widget.setVisible(not expanded)
-        self.expanded_widget.setVisible(expanded)
-        if expanded:
-            self.panel_layout.setContentsMargins(18, 14, 18, 12)
-            self.panel_layout.setSpacing(10)
-        else:
-            self.panel_layout.setContentsMargins(20, 10, 20, 10)
-            self.panel_layout.setSpacing(7)
-        self._place(EXPANDED if expanded else PILL)
-
-    def _select(self, tab: str) -> None:
-        self.stack.setCurrentIndex(_TABS[tab])
-        for key, button in self._tabs.items():
-            button.setChecked(key == tab)
-        if tab == "chat":
-            self._sync_bubble_widths(scroll=False)
-
-    def _bring_front(self) -> None:
-        if self.isMinimized():
-            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
-        self.show()
-        self.raise_()
-        self.activateWindow()
-        _raise_to_front(self)
-
-    def show_pill(self) -> None:
-        """Compact launcher: the default view on Ctrl + J."""
-        self._set_view(False)
-        self._bring_front()
-
-    def show_expanded(self, tab: str | None = None) -> None:
-        if tab:
-            self._select(tab)
-        self._set_view(True)
-        self._bring_front()
-        if self.stack.currentIndex() == _TABS["chat"]:
-            QTimer.singleShot(60, self.input.setFocus)
-        QTimer.singleShot(80, self._scroll_bottom)
-
-    def show_chat(self) -> None:
-        """Show the full chat window and focus the composer."""
-        self.show_expanded("chat")
-
-    def hide_chat(self) -> None:
-        """Hide the window completely; Jimmy keeps running in the tray."""
+    def prepare_quit(self) -> None:
+        self._quitting = True
+        for timer in self.findChildren(QTimer):
+            timer.stop()
+        for timer in list(self._sent_timers.values()):
+            timer.stop()
+        self._sent_timers.clear()
+        self._stop_pulse()
+        if self._typing is not None:
+            self._typing.stop()
+        self.toast.hide()
+        if self.tray is not None:
+            self.tray.hide()
         self.hide()
 
-    def _hotkey_should_close(self) -> bool:
-        """Only an actually focused Jimmy window closes on the hotkey."""
-        return self.isVisible() and self.isActiveWindow() and not self.isMinimized()
-
-    def toggle_chat(self) -> None:
-        """Ctrl+J: open the pill; hide only when Jimmy is actually in front.
-
-        A visible-but-unfocused window (behind a browser, minimised, or on
-        another virtual desktop) must be brought forward, not shrunk or hidden.
-        """
-        if self._hotkey_should_close():
-            self.hide_chat()
-        elif self.isVisible():
-            self._bring_front()
-        else:
-            self.show_pill()
-
-    # Kept for the app's startup path.
-    def show_window(self) -> None:
-        self.show_chat()
-
-    # ------------------------------------------------------------------
-    # State + content
-    # ------------------------------------------------------------------
-    def set_state(self, state: str) -> None:
-        self._state = state
-        self.status_label.setText(_STATUS.get(state, "Ready"))
-
-    def set_backend(self, text: str) -> None:
-        self.backend_label.setText(text)
-        if self.tray is not None:
-            self.tray.setToolTip(f"Jimmy — {text}")
-
-    def set_status_hint(self, text: str) -> None:
-        self.hint_label.setText(text)
-
-    # -- chat ----------------------------------------------------------
-    def _bubble_width(self) -> int:
-        viewport = self.chat_scroll.viewport().width()
-        if viewport <= 1:
-            viewport = EXPANDED.width() - 80
-        return max(180, min(378, viewport - 46))
-
-    def _sync_bubble_widths(self, scroll: bool = True) -> None:
-        width = self._bubble_width()
-        for index in range(self.chat_layout.count()):
-            widget = self.chat_layout.itemAt(index).widget()
-            if isinstance(widget, Bubble):
-                widget.set_max_content_width(width)
-        if scroll:
-            self._scroll_bottom()
-
-    def _add_bubble(self, bubble: Bubble, align_right: bool, scroll: bool = True) -> Bubble:
-        bubble.set_max_content_width(self._bubble_width())
-        alignment = (
-            Qt.AlignmentFlag.AlignRight if align_right else Qt.AlignmentFlag.AlignLeft
-        )
-        self.chat_layout.insertWidget(self.chat_layout.count() - 1, bubble, 0, alignment)
-        if scroll:
-            self._scroll_bottom()
-        return bubble
-
-    def load_history(self, messages: list[dict]) -> None:
-        """Restore the previous conversation into the chat view."""
-        self.clear_chat()
-        for row in messages:
-            role = (row.get("role") or "").strip()
-            text = (row.get("text") or "").strip()
-            if role not in ("user", "assistant") or not text:
-                continue
-            self._add_bubble(Bubble(role, text), role == "user", scroll=False)
-        self._sync_bubble_widths(scroll=False)
-        self._scroll_bottom()
-
-    def add_user_message(self, text: str) -> None:
-        self._add_bubble(Bubble("user", text), True)
-
-    def begin_assistant(self) -> Bubble:
-        self._stream_bubble = Bubble("assistant")
-        self._stream_bubble.set_streaming(True)
-        self._add_bubble(self._stream_bubble, False)
-        return self._stream_bubble
-
-    def append_answer(self, delta: str) -> None:
-        if self._stream_bubble is None:
-            self.begin_assistant()
-        assert self._stream_bubble is not None
-        self._stream_bubble.append(delta)
-        self._scroll_bottom()
-
-    def finish_answer(self, text: str | None = None) -> None:
-        if self._stream_bubble is None:
-            if text:
-                self.add_assistant_message(text)
-            return
-        if text is not None:
-            self._stream_bubble.set_markdown(text)
-        self._stream_bubble.set_streaming(False)
-        self._stream_bubble = None
-        self._scroll_bottom()
-
-    def add_assistant_message(self, text: str) -> None:
-        self._add_bubble(Bubble("assistant", text), False)
-
-    def set_sources(self, sources: list[dict]) -> None:
-        if not sources:
-            self._sources_html = ""
-            self.sources_label.hide()
-            return
-        chunks = []
-        for source in sources[:5]:
-            url = (source.get("url") or "").strip()
-            if not url:
-                continue
-            title = (source.get("title") or "").strip()
-            domain = (source.get("domain") or urlparse(url).netloc).removeprefix("www.")
-            chunks.append(
-                f'<a href="{html.escape(url)}" title="{html.escape(title or domain)}">'
-                f"{html.escape(domain)}</a>"
-            )
-        if not chunks:
-            self._sources_html = ""
-            self.sources_label.hide()
-            return
-        self._sources_html = (
-            '<span style="color:#8D93A6;">Sources: </span>'
-            + '<span style="color:#5A6072;"> · </span>'.join(chunks)
-        )
-        self.sources_label.setText(self._sources_html)
-        self.sources_label.setVisible(True)
-        self._scroll_bottom()
-
-    def clear_chat(self) -> None:
-        while self.chat_layout.count() > 1:
-            item = self.chat_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
-        self.set_sources([])
-        self._stream_bubble = None
-
-    # -- confirmation ---------------------------------------------------
-    def show_confirm(self, hint: str) -> None:
-        self._confirm_active = True
-        self.confirm_label.setText(hint or "Are you sure?")
-        self.confirm_frame.show()
-        self._scroll_bottom()
-
-    def hide_confirm(self) -> None:
-        self._confirm_active = False
-        self.confirm_frame.hide()
-
-    @property
-    def confirm_active(self) -> bool:
-        return self._confirm_active
-
-    # ------------------------------------------------------------------
-    def _submit(self) -> None:
-        text = self.input.text().strip()
-        if not text:
-            return
-        self.input.clear()
-        self.text_submitted.emit(text)
-
-    def _scroll_bottom(self) -> None:
-        self._auto_scroll = True
-        for delay in (0, 16, 60, 160):
-            QTimer.singleShot(delay, self._pin_bottom)
-
-    def _pin_bottom(self) -> None:
-        bar = self.chat_scroll.verticalScrollBar()
-        bar.setValue(bar.maximum())
-
-    def _on_scroll_range_changed(self, _minimum: int, _maximum: int) -> None:
-        if self._auto_scroll:
-            self._pin_bottom()
-
-    def _on_scroll_value_changed(self, value: int) -> None:
-        bar = self.chat_scroll.verticalScrollBar()
-        self._auto_scroll = value >= bar.maximum() - 2
-
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        super().resizeEvent(event)
-        if self._view != "expanded":
-            return
-        if not self._width_sync_pending:
-            self._width_sync_pending = True
-            QTimer.singleShot(80, self._sync_after_resize)
-
-    def _sync_after_resize(self) -> None:
-        self._width_sync_pending = False
-        # Keep the user's place when they are reading older messages; if they
-        # were at the bottom, let the range change pin the newest reply.
-        self._sync_bubble_widths(scroll=False)
-
-    # ------------------------------------------------------------------
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._quitting:
             event.accept()
             return
         event.ignore()
-        self.hide()
-        if self.tray is not None and not self._tray_notice_shown:
-            self._tray_notice_shown = True
-            self.tray.showMessage(
-                "Jimmy is still running",
-                "Press Ctrl + J to open the chat.",
-                QSystemTrayIcon.MessageIcon.Information,
-                3000,
-            )
-
-    def prepare_quit(self) -> None:
-        self._quitting = True
-        if self.tray is not None:
-            self.tray.hide()
-        self.close()
-
-    def showMessage(self, title: str, body: str) -> None:  # noqa: N802
-        if self.tray is not None:
-            self.tray.showMessage(title, body, QSystemTrayIcon.MessageIcon.Information, 4000)
-
-    def open_config(self) -> None:
-        try:
-            os.startfile(str(paths.config_path()))  # type: ignore[attr-defined]
-        except Exception as exc:
-            log.warning("could not open config: %s", exc)
+        self.hide_chat()

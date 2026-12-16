@@ -25,12 +25,12 @@ def markdown_to_html(text: str) -> str:
     if not converted.strip():
         converted = html_lib.escape(text).replace("\n", "<br>")
     converted = converted.replace(
-        "<a href=", '<a style="color:#58E6FF; text-decoration:none;" href='
+        "<a href=", '<a style="color:#2E49D6; text-decoration:none;" href='
     )
     converted = _CITATION.sub(
-        r'<span style="color:#8B9DFF;">[\1]</span>', converted
+        r'<span style="color:#2E49D6;">[\1]</span>', converted
     )
-    return f'<div style="color:#EDEFF7;">{converted}</div>'
+    return f'<div style="color:#1C1B19;">{converted}</div>'
 
 
 class Bubble(QFrame):
@@ -45,12 +45,15 @@ class Bubble(QFrame):
         self.setMaximumWidth(self._max_content_width + 32)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(15, 10, 15, 12)
-        layout.setSpacing(4)
+        if role == "user":
+            layout.setContentsMargins(13, 15, 13, 15)
+        else:
+            layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
         self.tag = QLabel("YOU" if role == "user" else "JIMMY")
         self.tag.setObjectName("RoleTag")
-        layout.addWidget(self.tag)
+        self.tag.hide()
 
         self.content = QLabel()
         self.content.setObjectName("BubbleText")
@@ -109,11 +112,11 @@ class Bubble(QFrame):
         if self.role == "user":
             # User text is literal: never let it inject markup.
             body = html_lib.escape(self._raw).replace("\n", "<br>")
-            body = f'<div style="color:#EDEFF7;">{body}</div>'
+            body = f'<div style="color:#1C1B19;">{body}</div>'
         else:
             body = markdown_to_html(self._raw)
         if self._streaming:
-            body += '<span style="color:#6C8CFF;">&#9611;</span>'
+            body += '<span style="color:#2E49D6;">&#9611;</span>'
         return body
 
     def _render(self) -> None:

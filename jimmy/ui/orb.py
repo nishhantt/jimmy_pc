@@ -18,13 +18,13 @@ _STATE_SPEED = {
 }
 
 _PALETTES = {
-    "idle": ("#3EC9E8", "#5C6CFF", "#B85CFF"),
-    "listening": ("#4FF0D0", "#54C8FF", "#6C8CFF"),
-    "transcribing": ("#5AC8FF", "#7C9CFF", "#C77CFF"),
-    "thinking": ("#7C9CFF", "#B56CFF", "#FF6BD6"),
-    "answering": ("#58E6FF", "#6C8CFF", "#FF6BD6"),
-    "speaking": ("#FF9E5C", "#FF6BD6", "#8B6CFF"),
-    "error": ("#FF7A7A", "#FF5C8B", "#B45CFF"),
+    "idle": ("#2E49D6", "#2E49D6", "#6D6962"),
+    "listening": ("#2E49D6", "#3A55DD", "#6D6962"),
+    "transcribing": ("#2E49D6", "#3A55DD", "#6D6962"),
+    "thinking": ("#2E49D6", "#3A55DD", "#6D6962"),
+    "answering": ("#2E49D6", "#3A55DD", "#6D6962"),
+    "speaking": ("#2E49D6", "#3A55DD", "#B5531C"),
+    "error": ("#B5531C", "#B5531C", "#6D6962"),
 }
 
 

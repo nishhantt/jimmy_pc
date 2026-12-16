@@ -101,3 +101,41 @@ def test_chat_scrolls_to_latest_message(tmp_path: Path) -> None:
                 <= widget.content.height()
             )
     window.prepare_quit()
+
+
+def test_task_chat_reopens_and_archives_on_new_task(tmp_path: Path) -> None:
+    from jimmy.core.store import Store
+    from jimmy.ui import theme
+
+    app = _qapp()
+    previous_qss = app.styleSheet()
+    app.setStyleSheet(theme.QSS)
+    store = Store(tmp_path / "tasks.db")
+    session_id = store.save_task_session(
+        None,
+        "scan my pc for junk",
+        [
+            {"role": "user", "text": "scan my pc for junk"},
+            {"role": "assistant", "text": "Found 2 GB of junk."},
+        ],
+    )
+    sessions = store.list_task_sessions()
+    window = JimmyWindow(_config(tmp_path))
+    window.show_expanded("tasks")
+    _process(app)
+
+    assert window.task_menu.sizeHint().width() <= window.task_menu.width()
+    window.set_task_sessions(sessions)
+    window.open_task_session(sessions[0])
+    _process(app)
+    assert len(window.task_history_buttons) == 1
+    assert window.task_session_id == session_id
+    assert [m["role"] for m in window.task_messages] == ["user", "assistant"]
+
+    window._new_task()
+    _process(app)
+    assert window.task_messages == []
+    assert window.task_session_id is None
+    window.prepare_quit()
+    store.close()
+    app.setStyleSheet(previous_qss)
