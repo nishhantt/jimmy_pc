@@ -1,4 +1,4 @@
-"""Telegram Bot API bridge for the Clipboard tab (phone <-> PC).
+"""Telegram Bot API bridge for the Share tab (phone <-> PC).
 
 The .env file is loaded into the environment by ``jimmy.config`` at startup;
 this module only reads ``TELEGRAM_BOT_TOKEN`` and ``TELEGRAM_USER_ID``.
@@ -16,7 +16,22 @@ import requests
 
 log = logging.getLogger(__name__)
 
-DROP_DIR = Path.home() / "Downloads" / "TelegramDrop"
+def _downloads_dir() -> Path:
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "{374DE290-123F-4565-9164-39C4925E467B}")
+        return Path(os.path.expandvars(str(val)))
+    except Exception:
+        return Path.home() / "Downloads"
+
+
+DROP_DIR = _downloads_dir() / "TelegramDrop"
+MAX_DOCUMENT_BYTES = 50 * 1024 * 1024
 _API = "https://api.telegram.org/bot{token}/{method}"
 _FILE_API = "https://api.telegram.org/file/bot{token}/{path}"
 
@@ -65,6 +80,60 @@ def send_message(text: str) -> bool:
 def send_telegram_alert(text: str) -> bool:
     """Public hook used by Jimmy's tool router."""
     return send_message(text)
+
+
+def send_document(path: str, caption: str = "") -> tuple[bool, str]:
+    """Send one file to the user's phone; Telegram bots cap documents at 50 MB."""
+    uid = _chat_id()
+    if uid is None or not _token():
+        return False, "Add TELEGRAM_BOT_TOKEN & TELEGRAM_USER_ID in .env"
+    source = Path(path)
+    try:
+        size = source.stat().st_size
+    except OSError:
+        return False, "That file no longer exists."
+    if not source.is_file():
+        return False, "That path is not a file."
+    if size > MAX_DOCUMENT_BYTES:
+        return False, f"File is {size / 1024 / 1024:.1f} MB; Telegram bots allow 50 MB."
+    try:
+        with source.open("rb") as handle:
+            response = requests.post(
+                _API.format(token=_token(), method="sendDocument"),
+                data={"chat_id": uid, "caption": caption.strip()[:1024]},
+                files={"document": (source.name, handle)},
+                timeout=180,
+            )
+        payload = response.json()
+    except (requests.RequestException, ValueError, OSError) as exc:
+        log.debug("telegram sendDocument failed: %s", exc)
+        return False, "Couldn't reach Telegram. Check the token."
+    if not payload.get("ok"):
+        return False, (payload.get("description") or "Telegram rejected the file.")[:160]
+    return True, f"Sent {source.name} to your phone."
+
+
+def recent_files(limit: int = 5) -> list[dict]:
+    """Newest files received from Telegram, newest first."""
+    try:
+        files = [p for p in DROP_DIR.iterdir() if p.is_file()]
+    except OSError:
+        return []
+    rows: list[dict] = []
+    for path in sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)[:limit]:
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        rows.append(
+            {
+                "name": path.name,
+                "path": str(path),
+                "size": stat.st_size,
+                "mtime": stat.st_mtime,
+            }
+        )
+    return rows
 
 
 def _download(file_id: str, name: str, message_id: int) -> str | None:
