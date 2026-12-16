@@ -1,13 +1,17 @@
 # Jimmy
 
 A fast, private desktop assistant for Windows. Chat with Jimmy in plain English and he opens
-apps, answers questions from the web, controls the machine, cleans it up, and keeps notes,
-reminders, and timers.
+apps, answers questions from the web, controls the machine, cleans it up, runs step-by-step
+workflows, moves files to your phone, and keeps notes, reminders, and timers.
 
+- **Porcelain interface** — a compact light card with Chat, Tasks, and Files tabs, inline
+  approvals, task progress checklists, quick actions, and a global composer.
 - **Instant commands** through a deterministic intent router — no AI latency for "open Chrome".
 - **Web answers** with live search and readable summaries, with optional LLM polish.
-- **Phone ↔ PC Telegram bridge** — send clipboard text and files both ways from the Clipboard tab.
-- **Tiny always-on-top orb** bottom-right as a status dot — the chat opens only with the hotkey.
+- **Phone ↔ PC Telegram bridge** — send files from the Files tab, open files received from
+  your phone, and opt in to a short phone alert when a task finishes.
+- **Keyboard-first** — **Ctrl + J** opens Jimmy, **Ctrl + 1/2/3** switches tabs, and **Esc**
+  hides the window.
 - **Chat-only for now** — the voice pipeline is disabled, so nothing listens or speaks.
 
 > Voice input and spoken replies are currently turned off. The speech modules are still in the
@@ -42,12 +46,18 @@ your message.
 | Action | How |
 | --- | --- |
 | Open the chat | Press **Ctrl + J** |
-| Send a message | Type in the chat box and press **Enter** |
-| Dismiss / hide | The window collapses on its own after a few seconds |
+| Switch tabs | Click **Chat**, **Tasks**, or **Files** — or press **Ctrl + 1 / 2 / 3** |
+| Send a message | Type in the composer and press **Enter** |
+| Run a quick action | Open **Tasks** and pick a card such as **Clean temp** or **Game Mode** |
+| Send a file to your phone | Open **Files**, drop a file in **Send to phone**, or click **Browse** |
+| Phone alerts for tasks | Turn on the **Alert phone** switch in the composer |
+| Pin / hide | Use the pin or **×** button in the header, or press **Esc** to hide |
 | Quit | Right-click the tray icon → **Quit Jimmy** |
 
 Jimmy asks for confirmation before anything destructive (shutdown, restart, logoff,
-cleaning files, emptying the recycle bin). Type **"yes"** or **"cancel"**, or use the card.
+cleaning files, emptying the recycle bin, uninstalling apps, ending heavy apps). Use the
+inline **Deny** / **Allow once** card, or type **"yes"** or **"cancel"**. Long-running
+tasks show a live checklist in **Tasks** and keep a task session you can reopen.
 
 ### Example commands
 
@@ -59,8 +69,12 @@ cleaning files, emptying the recycle bin). Type **"yes"** or **"cancel"**, or us
 - **PC** — "set volume to 40", "make it louder", "dim the screen", "next song",
   "take a screenshot", "what's on my clipboard", "lock the screen"
 - **Power** — "shut down the PC", "restart", "sleep" (always confirmed first)
-- **Maintenance** — "scan my PC for junk", "clean my PC", "is my PC slow",
-  "how much RAM do I have", "what's my battery percentage"
+- **Maintenance** — "scan my PC for junk", "clean my PC", "empty the recycle bin",
+  "is my PC slow", "how much RAM do I have", "what's my battery percentage"
+- **Startup & heavy apps** — "list startup apps", "disable Spotify at startup",
+  "enable Steam at startup", "end heavy apps"
+- **Tasks & alerts** — "enable game mode", "open incognito", "notify me on phone",
+  "turn off phone notifications"
 - **Notes** — "note buy milk", "remember my locker code is 1234", "show my notes"
 - **Reminders & timers** — "remind me to call mom at 6 pm", "set a timer for 10 minutes"
 - **Files** — "find the file budget", "where is my report"
@@ -80,21 +94,25 @@ fast extractive summaries. For more fluent, conversational answers, connect one 
    tier), `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `TOGETHER_API_KEY`,
    or `XAI_API_KEY`.
 
-Jimmy shows the active backend in the window footer. If nothing is configured it says
-"Web search · offline summaries" and still answers.
+Jimmy keeps the active backend in the status label's tooltip. If no LLM is configured it
+falls back to web-search summaries and still answers.
 
 ---
 
 ## Phone ↔ PC (Telegram)
 
-The **Clipboard** tab syncs your phone and PC through a Telegram bot:
+The **Files** tab syncs your phone and PC through a Telegram bot:
 
-- **Phone → PC** — incoming texts fill *Latest From Phone* and *Recent Clips*; with
-  **Auto-Copy** on they are copied to the Windows clipboard immediately. Photos, documents,
-  audio and other files are downloaded to `%USERPROFILE%\Downloads\TelegramDrop`.
-- **PC → Phone** — *Push PC Clipboard to Phone* and the quick-text box post straight to your
-  Telegram chat. Saying **"notify me on phone"** or **"send to phone"** sends an alert through
-  the tool router.
+- **Phone → PC** — texts you send the bot appear in the chat and run as normal Jimmy
+  commands. Photos, documents, audio, and other files are downloaded to your Downloads
+  folder under `TelegramDrop` and listed in **From your phone**, where you can open or
+  reveal them. The **Files** tab shows a dot while new files are waiting.
+- **PC → Phone** — drop a file on **Send to phone** or click **Browse** to send it to your
+  Telegram chat; **Sent** shows live progress and delivery status (bots allow files up to
+  50 MB).
+- **Task alerts** — turn on **Alert phone** in the composer, or say **"notify me on
+  phone"**, and Jimmy sends one short Telegram message when a task finishes. The hint under
+  the composer shows whether alerts are off or on.
 
 Setup: copy `.env.example` to `.env` and fill in both values:
 
@@ -120,6 +138,7 @@ Common options:
 | `assistant.hotkey` | `"ctrl+j"` | Opens and focuses the chat |
 | `assistant.start_hidden` | `true` | Start in the tray only |
 | `assistant.confirm_destructive` | `true` | Ask before shutdown/clean/etc. |
+| `ui.always_on_top` | `true` | Keep the card above other windows (toggle with the header pin) |
 | `llm.provider` | `"auto"` | `auto`, `ollama`, `openai`, `lmstudio`, or `none` |
 | `llm.model` | `""` | Empty = auto-pick for the provider |
 | `search.max_results` | `5` | Web results considered per question |
@@ -172,14 +191,16 @@ jimmy/
     tts.py           edge-tts with SAPI fallback (dormant)
     wake.py          Optional Vosk wake word (dormant)
   ui/
-    window.py        Orb, expanded chat, tray, confirmation card
-    orb.py           Animated gradient orb
+    window.py        Porcelain window, Chat/Tasks/Files tabs, composer, tray
+    widgets.py       Workflow checklist, quick actions, approval card, file rows, toast
+    icons.py         Built-in SVG icon set
     bubble.py        Markdown / streaming message bubbles
-    theme.py         Stylesheet and fonts
+    steps.py         Step progress cards
+    theme.py         Porcelain palette, fonts and stylesheet
 tools/
-  telegram_bridge.py Telegram Bot API polling, push, alerts and file downloads
+  telegram_bridge.py Telegram Bot API polling, alerts, file uploads and downloads
   system_exec.py     Sandboxed command and filestore helpers used by the agent
-tests/               pytest suite (router, apps, cleaner, store, time, speech)
+tests/               pytest suite (UI, tasks, files, router, apps, cleaner, store, ...)
 ```
 
 ---
