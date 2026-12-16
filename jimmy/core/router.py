@@ -764,6 +764,23 @@ _REVERSE_OPEN_RE = re.compile(r"^([a-z0-9 .+#_-]{2,32})\s+(?:open|launch|start)$
 _CLOSE_RE = re.compile(
     r"^(?:close|kill|quit|exit|terminate|end|stop)\s+(?:the\s+|my\s+)?(.+)$"
 )
+_STARTUP_LIST_RE = re.compile(
+    r"^(?:list|show)\s+(?:me\s+)?(?:my\s+|the\s+)?startup\s+apps?$"
+    r"|^what\s+(?:startup\s+apps|(?:apps|programs)\s+that\s+start\s+with\s+windows)\s+do\s+i\s+have$"
+)
+_STARTUP_TOGGLE_SUFFIX_RE = re.compile(
+    r"^(disable|enable|turn\s+off|turn\s+on)\s+(.+?)\s+(?:from\s+)?(?:starting\s+)?"
+    r"(?:at\s+|on\s+|with\s+)?(?:windows\s+)?startup$"
+)
+_STARTUP_TOGGLE_PREFIX_RE = re.compile(
+    r"^(disable|enable|turn\s+off|turn\s+on)\s+startup\s+(?:for\s+)?(.+)$"
+)
+_END_HEAVY_RE = re.compile(
+    r"^(?:end|close|kill|stop)\s+(?:the\s+)?"
+    r"(?:heavy|unnecessary|unused|ram\s+eating|memory\s+hogging)\s+(?:apps?|programs?|processes)$"
+    r"|^close\s+(?:the\s+)?apps?\s+(?:that\s+)?(?:are\s+)?eating\s+(?:my\s+)?ram$"
+    r"|^free\s+up\s+ram\s+by\s+(?:closing|ending)\s+(?:heavy\s+)?(?:apps?|programs?)$"
+)
 _FOCUS_RE = re.compile(
     r"^(?:switch to|switch|focus on|focus|bring)\s+(?:the\s+|my\s+)?(.+?)"
     r"(?:\s+to\s+(?:the\s+)?front)?$"
@@ -1324,6 +1341,17 @@ def route(text: str, context_site: str | None = None, context_url: str | None = 
     subtitle = parse_subtitle_request(n)
     if subtitle is not None:
         return _intent("download_subtitle", subtitle, raw, 0.96)
+
+    if _STARTUP_LIST_RE.match(n):
+        return _intent("startup_list", raw=raw, conf=0.94)
+    toggle = _STARTUP_TOGGLE_SUFFIX_RE.match(n) or _STARTUP_TOGGLE_PREFIX_RE.match(n)
+    if toggle:
+        name = toggle.group(2).strip()
+        if name.casefold() not in {"apps", "app", "all", "them"}:
+            enabled = toggle.group(1).startswith(("enable", "turn on"))
+            return _intent("startup_toggle", {"name": name, "enabled": enabled}, raw, 0.93)
+    if _END_HEAVY_RE.match(n):
+        return _intent("end_heavy_apps", raw=raw, conf=0.92)
 
     # -- time / date -------------------------------------------------------
     if _TIME_RE.match(n):

@@ -53,6 +53,13 @@ class Store:
                     updated REAL NOT NULL,
                     UNIQUE(phrase, intent)
                 );
+                CREATE TABLE IF NOT EXISTS task_sessions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    messages TEXT NOT NULL DEFAULT '[]',
+                    created REAL NOT NULL,
+                    updated REAL NOT NULL
+                );
                 """
             )
             self._conn.commit()
@@ -252,6 +259,44 @@ class Store:
             cur = self._conn.execute("DELETE FROM learned_intents")
             self._conn.commit()
             return int(cur.rowcount or 0)
+
+    # ------------------------------------------------------------------
+    # Task chat sessions (left sidebar memory)
+    # ------------------------------------------------------------------
+    def save_task_session(self, session_id: int | None, title: str, messages: list[dict]) -> int:
+        title = " ".join((title or "Task").split())[:48] or "Task"
+        payload = json.dumps(messages or [], ensure_ascii=False)
+        now = time.time()
+        with self._lock:
+            if session_id:
+                self._conn.execute(
+                    "UPDATE task_sessions SET title=?, messages=?, updated=? WHERE id=?",
+                    (title, payload, now, int(session_id)),
+                )
+                self._conn.commit()
+                return int(session_id)
+            cur = self._conn.execute(
+                "INSERT INTO task_sessions(title, messages, created, updated) VALUES (?,?,?,?)",
+                (title, payload, now, now),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def list_task_sessions(self, limit: int = 12) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, title, messages, updated FROM task_sessions ORDER BY updated DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        items = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["messages"] = json.loads(item.get("messages") or "[]")
+            except json.JSONDecodeError:
+                item["messages"] = []
+            items.append(item)
+        return items
 
     def close(self) -> None:
         with self._lock:

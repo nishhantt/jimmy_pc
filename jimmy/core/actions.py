@@ -15,7 +15,7 @@ from pathlib import Path
 
 from ..config import Config
 from ..core import appfinder, diagnostics, subtitles, system
-from ..core.apps import AppCatalog
+from ..core.apps import AppCatalog, PROTECTED_PROCESSES
 from ..core.cleaner import clean, format_bytes, report_markdown, scan
 from ..core.models import Intent
 from ..core.search import SearchService
@@ -470,6 +470,102 @@ class ActionRunner:
         return ActionResult(
             markdown="Opened Task View.",
             speech="Opening Task View.",
+        )
+
+    async def _do_startup_list(self, args, confirmed) -> ActionResult:
+        rows = await asyncio.to_thread(system.startup_apps)
+        if not rows:
+            return ActionResult(
+                markdown="I didn't find any startup apps for this account.",
+                speech="No startup apps found.",
+            )
+        enabled = sum(1 for row in rows if row["enabled"])
+        lines = ["**Startup apps**", ""]
+        lines += [
+            f"- {row['name']} — {'on' if row['enabled'] else 'off'}" for row in rows
+        ]
+        lines += [
+            "",
+            f"{enabled} of {len(rows)} are on. Say `disable <app> at startup` or `enable <app> at startup`.",
+        ]
+        return ActionResult(
+            markdown="\n".join(lines),
+            speech=f"You have {len(rows)} startup apps; {enabled} are enabled.",
+            metric=f"{enabled}/{len(rows)} startup apps enabled",
+        )
+
+    async def _do_startup_toggle(self, args, confirmed) -> ActionResult:
+        name = (args.get("name") or "").strip()
+        enabled = bool(args.get("enabled"))
+        rows = await asyncio.to_thread(system.startup_apps)
+        key = name.casefold()
+        matches = [row for row in rows if row["name"].casefold() == key]
+        if not matches:
+            matches = [row for row in rows if key in row["name"].casefold()]
+        if not matches:
+            return ActionResult(
+                markdown=f"I couldn't find **{name}** in startup apps. Say `list startup apps` to see them.",
+                speech=f"I couldn't find {name} in startup apps.",
+            )
+        if len(matches) > 1 and not any(row["name"].casefold() == key for row in matches):
+            names = ", ".join(row["name"] for row in matches[:5])
+            return ActionResult(markdown=f"Which one? {names}", speech="Which one?")
+        target = matches[0]["name"]
+        ok, message = await asyncio.to_thread(system.set_startup_app, target, enabled)
+        return ActionResult(
+            markdown=message,
+            speech=message if ok else "I couldn't change that startup app.",
+            metric=f"{target} {'on' if enabled else 'off'}",
+        )
+
+    async def _do_end_heavy_apps(self, args, confirmed) -> ActionResult:
+        if not confirmed:
+            rows = await asyncio.to_thread(heavy_processes, 8)
+            chosen = []
+            for row in rows:
+                name = row["name"].casefold()
+                if name in PROTECTED_PROCESSES or name in {"python.exe", "pythonw.exe"}:
+                    continue
+                chosen.append(row)
+                if len(chosen) == 5:
+                    break
+            if not chosen:
+                return ActionResult(
+                    markdown="Nothing heavy to close right now.",
+                    speech="Nothing heavy to close right now.",
+                )
+            args["names"] = [row["name"] for row in chosen]
+            detail = ", ".join(
+                f"{row['name']} ({row['memory']}% RAM)" for row in chosen
+            )
+            return ActionResult(
+                confirm=True,
+                confirm_hint=f"End {len(chosen)} heavy apps?",
+                markdown=f"**End these memory-heavy apps?**\n\n{detail}\n\nUnsaved work in them will be lost.",
+                speech=f"I can close {len(chosen)} heavy apps. Shall I?",
+            )
+
+        names = args.get("names") or []
+        if not names:
+            return ActionResult(
+                markdown="Say `end heavy apps` first so I know what to close.",
+                speech="Say end heavy apps first.",
+            )
+        closed = []
+        for name in names:
+            ok, _ = await asyncio.to_thread(self.apps.close, name)
+            if ok:
+                closed.append(name)
+        if not closed:
+            return ActionResult(
+                markdown="I couldn't close those apps. Windows may not allow it.",
+                speech="I couldn't close those apps.",
+            )
+        label = ", ".join(closed)
+        return ActionResult(
+            markdown=f"Closed {label}.",
+            speech=f"Closed {len(closed)} heavy apps.",
+            metric=f"closed {label}",
         )
 
     # ------------------------------------------------------------------
@@ -1045,11 +1141,13 @@ class ActionRunner:
                 metric="app not found",
             )
         if target.kind == "uri" and str(target.target).startswith("ms-settings:"):
+            hint = (
+                " You can also say `disable <app> at startup`."
+                if "startupapps" in str(target.target)
+                else " Use the toggle in the window that just opened."
+            )
             return ActionResult(
-                markdown=(
-                    f"**Opening {target.display}.** Use the toggle in the settings window "
-                    "that just opened — I can't flip Windows settings switches directly."
-                ),
+                markdown=f"**Opening {target.display}.**{hint}",
                 speech=f"Opening {target.display} settings.",
                 metric=f"opened {target.target}",
             )
@@ -1222,7 +1320,7 @@ class ActionRunner:
         if autoplay:
             return ActionResult(
                 markdown=f"Playing **{query}** on YouTube (best match).",
-                speech="Playing it on YouTube.",
+                speech=f'Playing "{query}" on YouTube.',
                 metric=f"opened YouTube autoplay for {query}",
             )
         return ActionResult(

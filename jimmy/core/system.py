@@ -71,6 +71,86 @@ def task_view() -> None:
     _hotkey(VK_LWIN, VK_TAB)
 
 
+# shortcut: Run-key apps only; Startup folders and UWP tasks need extra registry paths.
+_STARTUP_RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_STARTUP_APPROVED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+
+
+def startup_apps() -> list[dict]:
+    """List Windows startup apps with the enabled state Task Manager shows."""
+    import winreg
+
+    rows: list[dict] = []
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, _STARTUP_RUN) as run:
+                index = 0
+                while True:
+                    try:
+                        name, command, _ = winreg.EnumValue(run, index)
+                    except OSError:
+                        break
+                    index += 1
+                    enabled = True
+                    try:
+                        with winreg.OpenKey(hive, _STARTUP_APPROVED) as approved:
+                            data, _ = winreg.QueryValueEx(approved, name)
+                        enabled = not (isinstance(data, bytes) and data and data[0] & 1)
+                    except OSError:
+                        pass
+                    rows.append({"name": name, "command": command, "enabled": enabled})
+        except OSError:
+            continue
+    seen: set[str] = set()
+    unique = []
+    for row in rows:
+        key = row["name"].casefold()
+        if key not in seen:
+            seen.add(key)
+            unique.append(row)
+    return unique
+
+
+def set_startup_app(name: str, enabled: bool) -> tuple[bool, str]:
+    """Flip Task Manager's startup approval bit without deleting the Run entry."""
+    import winreg
+
+    name = (name or "").strip()
+    if not name:
+        return False, "Which startup app?"
+    hives = []
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, _STARTUP_RUN) as run:
+                winreg.QueryValueEx(run, name)
+            hives.append(hive)
+        except OSError:
+            continue
+    if not hives:
+        return False, f"{name} isn't in your startup apps. Say 'list startup apps' to see them."
+
+    changed = 0
+    for hive in hives:
+        try:
+            with winreg.OpenKey(hive, _STARTUP_APPROVED, 0, winreg.KEY_WRITE) as approved:
+                try:
+                    data, _ = winreg.QueryValueEx(approved, name)
+                except OSError:
+                    data = b""
+                blob = bytearray((data or b"")[:12].ljust(12, b"\0"))
+                blob[0] = 2 if enabled else 3
+                if not enabled:
+                    stamp = int(time.time() * 10_000_000) + 116444736000000000
+                    blob[4:12] = stamp.to_bytes(8, "little")
+                winreg.SetValueEx(approved, name, 0, winreg.REG_BINARY, bytes(blob))
+                changed += 1
+        except OSError:
+            continue
+    if not changed:
+        return False, f"Windows didn't let me change {name} (system entries need admin rights)."
+    return True, f"{name} will {'start' if enabled else 'stay off'} when Windows starts."
+
+
 def minimize_window() -> None:
     _hotkey(VK_LWIN, VK_DOWN)
 

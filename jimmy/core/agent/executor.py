@@ -7,6 +7,7 @@ step and returns it, so the chat can ask the user first.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable
 
 from .planner import Step
@@ -29,10 +30,28 @@ def describe(step: Step) -> str:
     return f"{step.tool}({args})"
 
 
+def step_label(step: Step) -> str:
+    """Short human label for the live checklist."""
+    args = step.args
+    if step.tool == "create_folder":
+        return f"Create folder {args.get('path', '')}"
+    if step.tool == "find_files":
+        return f"Find “{args.get('pattern', '')}” in {args.get('folder', '')}"
+    if step.tool == "largest_files":
+        return f"Measure large files in {args.get('folder', '')}"
+    if step.tool in ("move_path", "copy_path"):
+        source = str(args.get("source") or "")
+        return f"{step.tool.split('_')[0].title()} {Path(source).name}"
+    if step.tool == "rename_path":
+        return f"Rename {Path(str(args.get('path') or '')).name}"
+    return step.tool.replace("_", " ").title()
+
+
 def run_plan(
     steps: list[Step],
     confirmed: bool = False,
     on_status: Callable[[str], None] | None = None,
+    on_step: Callable[[int, str], None] | None = None,
 ) -> RunReport:
     report = RunReport()
     total = len(steps)
@@ -43,6 +62,8 @@ def run_plan(
             if on_status:
                 on_status(f"Waiting for your approval: {describe(step)}")
             return report
+        if on_step:
+            on_step(index - 1, "running")
         if on_status:
             on_status(f"Step {index} of {total}: {step.tool}…")
         try:
@@ -51,10 +72,14 @@ def run_plan(
             result = ToolResult(False, f"Unexpected error: {exc}")
         if not result.ok:
             report.failed = (step, result)
+            if on_step:
+                on_step(index - 1, "failed")
             if on_status:
                 on_status(f"Stopped at step {index}: {result.message}")
             return report
         report.completed.append((step, result))
+        if on_step:
+            on_step(index - 1, "done")
         if on_status:
             on_status(result.message)
     return report

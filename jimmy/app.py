@@ -18,7 +18,7 @@ from .config import Config
 from .core.actions import ActionResult, ActionRunner
 from .core.answers import AnswerService
 from .core.agent import PlanError, Step, make_plan
-from .core.agent.executor import describe, run_plan
+from .core.agent.executor import describe, run_plan, step_label
 from .core.apps import AppCatalog, site_lookup
 from .core.llm import LLMClient
 from .core.learning import LearningService
@@ -34,6 +34,15 @@ log = logging.getLogger(__name__)
 # Only chat-fallback requests that mention files or folders are sent to the planner.
 _FILE_TASK_RE = re.compile(
     r"\b(folders?|files?|directory|rename|move|copy|largest|biggest|duplicates?|documents?)\b",
+    re.IGNORECASE,
+)
+_NOTIFY_ON_RE = re.compile(
+    r"\b(?:notify|ping|alert|message|text)\s+me\b|\bnotify\s+(?:me\s+)?(?:when|after|on)\b",
+    re.IGNORECASE,
+)
+_NOTIFY_OFF_RE = re.compile(
+    r"\b(?:don'?t|do\s+not|stop|no)\s+(?:notify|ping|alert|text)\b|"
+    r"\b(?:turn|switch)\s+off\s+(?:phone\s+)?notif",
     re.IGNORECASE,
 )
 
@@ -72,7 +81,9 @@ class Assistant(QObject):
 
         self._state = "idle"
         self._pending: Intent | None = None
+        self._pending_task = False
         self._agent_pending: list[Step] | None = None
+        self._task_notify = False
         self._last_action: Intent | None = None
         self._last_site: str | None = None
         self._last_url: str | None = None
@@ -88,6 +99,9 @@ class Assistant(QObject):
     def _connect(self) -> None:
         self.window.text_submitted.connect(self._on_text)
         self.window.quick_action.connect(self._on_quick_action)
+        self.window.task_submitted.connect(self._on_task_text)
+        self.window.task_new_requested.connect(self._refresh_task_sessions)
+        self.window.notify_toggled.connect(self._set_task_notify)
         self.window.confirm_response.connect(self._on_confirm)
         self.window.quit_requested.connect(self._on_quit)
         self.window.config_requested.connect(self.window.open_config)
@@ -110,10 +124,16 @@ class Assistant(QObject):
 
     async def start(self) -> None:
         self._restore_history()
-        if self.config.get("assistant.start_hidden", False) and self.window.tray is not None:
+        sessions = self._restore_task_sessions()
+        start_hidden = (
+            self.config.get("assistant.start_hidden", False) and self.window.tray is not None
+        )
+        if start_hidden:
             self.window.hide_chat()
         else:
             self.window.show_window()
+            if sessions:
+                self.window.show_expanded("tasks")
 
         self.hotkeys.start()
         hotkey = (
@@ -164,6 +184,58 @@ class Assistant(QObject):
             self.window.load_history(rows)
             log.info("Restored %d chat messages", len(rows))
 
+    def _restore_task_sessions(self) -> list[dict]:
+        """Reopen the last task chat and list older ones in the sidebar."""
+        try:
+            sessions = self.store.list_task_sessions()
+        except Exception as exc:
+            log.debug("could not restore task sessions: %s", exc)
+            return []
+        self.window.set_task_sessions(sessions)
+        if sessions:
+            self.window.open_task_session(sessions[0])
+        return sessions
+
+    def _refresh_task_sessions(self) -> None:
+        try:
+            sessions = self.store.list_task_sessions()
+        except Exception as exc:
+            log.debug("could not refresh task sessions: %s", exc)
+            return
+        self.window.set_task_sessions(sessions)
+
+    def _task_message(self, role: str, text: str) -> None:
+        """Render and persist a task message so it survives a restart."""
+        self.window.add_task_message(role, text)
+        messages = self.window.task_messages
+        title = next((m["text"] for m in messages if m["role"] == "user"), "Task")
+        try:
+            self.window.task_session_id = self.store.save_task_session(
+                self.window.task_session_id, title, messages
+            )
+        except Exception as exc:
+            log.debug("could not save task session: %s", exc)
+
+    def _set_task_notify(self, enabled: bool) -> None:
+        self._task_notify = bool(enabled)
+
+    def _handle_notify_command(self, text: str, task: bool) -> bool:
+        if _NOTIFY_OFF_RE.search(text):
+            enabled, message = False, "Phone notifications are off for this task."
+        elif _NOTIFY_ON_RE.search(text):
+            enabled, message = True, "I'll text your phone when this task finishes."
+        else:
+            return False
+        self._set_task_notify(enabled)
+        self.window.set_notify(enabled)
+        if task:
+            self._task_message("assistant", message)
+        else:
+            self.window.add_assistant_message(message)
+            self.store.add_message("assistant", message)
+        self._set_state("idle")
+        return True
+
     # ------------------------------------------------------------------
     # Input events
     # ------------------------------------------------------------------
@@ -189,6 +261,79 @@ class Assistant(QObject):
         """Task cards re-use the normal intent pipeline."""
         self.window.show_expanded("chat")
         self._on_text(text)
+
+    def _on_task_text(self, text: str) -> None:
+        if self._shutting_down:
+            return
+        self._start_pipeline(self._handle_task(text))
+
+    async def _handle_task(self, text: str) -> None:
+        text = (text or "").strip()
+        if not text:
+            return
+        self._pending = None
+        self._pending_task = False
+        self._agent_pending = None
+        self.window.hide_confirm()
+        if self._handle_notify_command(text, task=True):
+            return
+        self._task_message("user", text)
+        self.window.begin_steps([f"Run {text[:70]}"], view="tasks")
+        self.window.update_step(0, "running")
+        try:
+            intent = route(text, context_site=self._last_site, context_url=self._last_url)
+            log.info("Task intent: %s %s (conf %.2f)", intent.name, intent.args, intent.confidence)
+            self._set_state("thinking")
+            result = await self.actions.execute(intent)
+            self.window.update_step(0, "pending" if result.confirm else "done")
+            await self._render_task(result, intent, text)
+        except Exception as exc:
+            log.exception("task failed")
+            self.window.update_step(0, "failed")
+            result = ActionResult(markdown=f"That didn't work: `{exc}`", speech="Task failed.")
+            await self._render_task(result, Intent(name="chat", raw=text), text)
+        finally:
+            self.window.end_steps()
+
+    def _send_phone_alert(self, msg: str) -> None:
+        if not self._task_notify or not msg.strip():
+            return
+        try:
+            from tools import telegram_bridge
+
+            asyncio.get_running_loop().create_task(
+                asyncio.to_thread(telegram_bridge.send_telegram_alert, msg.strip())
+            )
+        except Exception:
+            log.debug("task telegram notify failed", exc_info=True)
+
+    def _notify_task_telegram(self, text: str, result: ActionResult) -> None:
+        if not self._task_notify:
+            return
+        body = " ".join((result.markdown or result.speech or "").split())
+        failed = body.lower().startswith(
+            ("that didn't work", "i couldn't", "i'm not sure", "i need")
+        ) or "failed" in body.lower() or "couldn't" in body.lower()
+        natural = " ".join((result.speech or "").split())
+        if not natural:
+            natural = body.split(". ")[0][:220] if body else text
+        msg = f"Couldn't finish: {natural}" if failed else natural
+        self._send_phone_alert(msg)
+
+    async def _render_task(self, result: ActionResult, intent: Intent, source_text: str) -> None:
+        if result.confirm:
+            self._pending = intent
+            self._pending_task = True
+            body = result.markdown or result.confirm_hint or "Confirm?"
+            self._task_message("assistant", body)
+            self.window.show_confirm(result.confirm_hint or "Are you sure?")
+            self._set_state("idle")
+            return
+        body = result.markdown or result.speech or "Done."
+        self._task_message("assistant", body)
+        if not result.silent:
+            self._notify_task_telegram(source_text, result)
+        self._set_state("idle")
 
     def _on_confirm(self, accepted: bool) -> None:
         self._start_pipeline(self._resolve_confirmation(accepted))
@@ -244,6 +389,9 @@ class Assistant(QObject):
                 return
             self._pending = None
             self.window.hide_confirm()
+
+        if self._handle_notify_command(text, task=False):
+            return
 
         history = self.store.history_for_llm(8)
         self.window.add_user_message(text)
@@ -430,10 +578,16 @@ class Assistant(QObject):
         return True
 
     async def _execute_agent(self, steps: list[Step], confirmed: bool) -> None:
-        report = run_plan(
-            steps, confirmed=confirmed,
+        self.window.begin_steps([step_label(step) for step in steps], view="chat")
+        report = await asyncio.to_thread(
+            run_plan,
+            steps,
+            confirmed=confirmed,
             on_status=lambda msg: log.info("agent: %s", msg),
+            on_step=self.window.step_event.emit,
         )
+        self.app.processEvents()  # deliver queued step updates before closing the card
+        self.window.end_steps()
         if report.pending_confirmation is not None:
             # Steps before the risky one already ran; resume from it after approval.
             remaining = steps[len(report.completed):]
@@ -457,6 +611,12 @@ class Assistant(QObject):
         body = "\n".join(lines)
         self.window.add_assistant_message(body)
         self.store.add_message("assistant", body)
+        if self._task_notify:
+            if report.failed is not None:
+                self._send_phone_alert(f"Couldn't finish: {report.failed[1].message}")
+            else:
+                last = report.completed[-1][1].message if report.completed else body
+                self._send_phone_alert(last)
         self._set_state("idle")
 
     async def _resolve_agent(self, accepted: bool) -> None:
@@ -480,22 +640,30 @@ class Assistant(QObject):
             await self._resolve_agent(accepted)
             return
         pending = self._pending
+        pending_task = self._pending_task
         self._pending = None
+        self._pending_task = False
         self.window.hide_confirm()
         if pending is None:
             self._set_state("idle")
             return
         if not accepted:
             message = "Okay, cancelled."
-            self.window.add_assistant_message(message)
-            self.store.add_message("assistant", message)
+            if pending_task:
+                self._task_message("assistant", message)
+            else:
+                self.window.add_assistant_message(message)
+                self.store.add_message("assistant", message)
             self._set_state("idle")
             return
         self._set_state("thinking")
         result = await self.actions.execute(pending, confirmed=True)
-        await self._render_action(result, pending)
-        if not result.confirm:
-            self._last_action = pending
+        if pending_task:
+            await self._render_task(result, pending, pending.raw)
+        else:
+            await self._render_action(result, pending)
+            if not result.confirm:
+                self._last_action = pending
 
     async def _render_action(
         self, result: ActionResult, intent: Intent
